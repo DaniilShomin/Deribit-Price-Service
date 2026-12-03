@@ -48,7 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.include_router(api_router, prefix="/api/v1")
     application.include_router(health_router)
-    add_request_logging(application)
+    add_request_logging(application, resolved_settings)
 
     @application.exception_handler(InvalidPeriodError)
     async def handle_invalid_period(

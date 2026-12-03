@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_format: Literal["console", "json"] = "console"
 
+    api_rate_limit_enabled: bool = True
+    api_rate_limit_requests: int = Field(default=60, ge=1)
+    api_rate_limit_window_seconds: float = Field(default=60.0, gt=0)
+
     database_url: str = (
         "postgresql+asyncpg://price_service:price_service@localhost:5432/price_service"
     )
@@ -41,6 +45,7 @@ class Settings(BaseSettings):
     deribit_timeout_seconds: float = Field(default=10.0, gt=0)
     deribit_max_attempts: int = Field(default=3, ge=1, le=10)
     deribit_retry_backoff_seconds: float = Field(default=0.5, ge=0)
+    deribit_max_retry_after_seconds: float = Field(default=30.0, gt=0)
 
     celery_broker_url: str = "filesystem://"
     celery_data_dir: Path = Path(".celery")

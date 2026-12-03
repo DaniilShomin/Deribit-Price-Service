@@ -53,6 +53,7 @@ async def collect_prices_once(
                 base_url=settings.deribit_base_url,
                 max_attempts=settings.deribit_max_attempts,
                 retry_backoff_seconds=settings.deribit_retry_backoff_seconds,
+                max_retry_after_seconds=settings.deribit_max_retry_after_seconds,
             )
             async with session_factory() as db_session:
                 service = PriceCollectionService(

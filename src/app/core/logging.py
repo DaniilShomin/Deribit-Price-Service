@@ -23,6 +23,7 @@ _EXTRA_FIELDS = (
     "path",
     "status",
     "duration_ms",
+    "retry_after",
     "ticker",
     "tickers",
     "attempt",

@@ -2,9 +2,12 @@
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import aiohttp
@@ -16,6 +19,36 @@ logger = logging.getLogger(__name__)
 
 class DeribitClientError(Exception):
     """Raised when an index price cannot be obtained from Deribit."""
+
+
+class DeribitRateLimitError(DeribitClientError):
+    """Raised when Deribit asks the client to slow down."""
+
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse a ``Retry-After`` header in seconds or HTTP-date form."""
+    if value is None or not value.strip():
+        return None
+
+    raw = value.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        seconds = (retry_at - datetime.now(UTC)).total_seconds()
+
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
 
 
 class DeribitIndexPriceClient:
@@ -33,15 +66,19 @@ class DeribitIndexPriceClient:
         base_url: str,
         max_attempts: int = 3,
         retry_backoff_seconds: float = 0.5,
+        max_retry_after_seconds: float = 30.0,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         if retry_backoff_seconds < 0:
             raise ValueError("retry_backoff_seconds must not be negative")
+        if max_retry_after_seconds <= 0:
+            raise ValueError("max_retry_after_seconds must be positive")
         self._session = session
         self._base_url = base_url.rstrip("/")
         self._max_attempts = max_attempts
         self._retry_backoff_seconds = retry_backoff_seconds
+        self._max_retry_after_seconds = max_retry_after_seconds
 
     async def get_index_price(self, ticker: Ticker) -> Decimal:
         """Return the current index price for ``ticker``.
@@ -72,6 +109,10 @@ class DeribitIndexPriceClient:
                 if attempt == self._max_attempts:
                     break
                 delay = self._retry_backoff_seconds * (2 ** (attempt - 1))
+                retry_after = getattr(exc, "retry_after", None)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                delay = min(delay, self._max_retry_after_seconds)
                 logger.warning(
                     "Deribit request failed for %s (attempt %d/%d): %s; retrying in %.2fs",
                     ticker.value,
@@ -82,6 +123,7 @@ class DeribitIndexPriceClient:
                     extra={
                         "ticker": ticker.value,
                         "attempt": attempt,
+                        "retry_after": retry_after,
                         "duration_ms": round((time.perf_counter() - started) * 1000, 2),
                     },
                 )
@@ -91,11 +133,23 @@ class DeribitIndexPriceClient:
         message = (
             f"Could not fetch {ticker.value} from Deribit after {self._max_attempts} attempt(s)"
         )
+        if isinstance(last_error, DeribitRateLimitError):
+            raise DeribitRateLimitError(
+                message,
+                retry_after=last_error.retry_after,
+            ) from last_error
         raise DeribitClientError(message) from last_error
 
     async def _request_json(self, url: str, params: Mapping[str, str]) -> Any:
         try:
             async with self._session.get(url, params=params) as response:
+                if response.status == 429:
+                    body = (await response.text())[:200]
+                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                    raise DeribitRateLimitError(
+                        f"Deribit rate limited the request for {params['index_name']}: {body!r}",
+                        retry_after=retry_after,
+                    )
                 if response.status != 200:
                     body = (await response.text())[:200]
                     raise DeribitClientError(f"Deribit returned HTTP {response.status}: {body!r}")

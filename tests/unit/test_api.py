@@ -17,11 +17,12 @@ from app.main import create_app
 from tests.support import InMemoryPriceRepository
 
 
-def _settings(tmp_path: Path) -> Settings:
+def _settings(tmp_path: Path, **overrides: object) -> Settings:
     return Settings(
         database_url="postgresql+asyncpg://test:test@localhost:5432/test",
         log_level="WARNING",
         environment="test",
+        **overrides,
     )
 
 
@@ -45,8 +46,9 @@ async def _client(
     tmp_path: Path,
     *,
     session: object | None = None,
+    settings: Settings | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
-    application = create_app(_settings(tmp_path))
+    application = create_app(settings or _settings(tmp_path))
     application.dependency_overrides[get_price_repository] = lambda: repository
     if session is not None:
         # /health depends on get_session, not on the repository.
@@ -287,6 +289,69 @@ async def test_unhandled_error_returns_request_id(tmp_path: Path) -> None:
     assert response.status_code == 500
     assert response.headers["X-Request-ID"] == "boom-1"
     assert response.json() == {"detail": "Internal server error"}
+
+
+async def test_rate_limit_returns_429(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        api_rate_limit_requests=2,
+        api_rate_limit_window_seconds=60,
+    )
+    async with _client(_repository(), tmp_path, settings=settings) as client:
+        first = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
+        second = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
+        limited = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd"},
+            headers={"X-Request-ID": "limited-1"},
+        )
+
+    assert first.status_code == 200
+    assert first.headers["X-RateLimit-Limit"] == "2"
+    assert first.headers["X-RateLimit-Remaining"] == "1"
+    assert second.status_code == 200
+    assert second.headers["X-RateLimit-Remaining"] == "0"
+    assert limited.status_code == 429
+    assert limited.headers["X-RateLimit-Limit"] == "2"
+    assert limited.headers["X-RateLimit-Remaining"] == "0"
+    assert limited.headers["Retry-After"] == "30"
+    assert limited.headers["X-Request-ID"] == "limited-1"
+    assert limited.json() == {"detail": "Too many requests"}
+
+
+async def test_health_is_exempt_from_rate_limit(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        api_rate_limit_requests=1,
+        api_rate_limit_window_seconds=60,
+    )
+    async with _client(
+        _repository(),
+        tmp_path,
+        session=_SessionStub(),
+        settings=settings,
+    ) as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.get("/api/v1/prices", params={"ticker": "btc_usd"})).status_code == 200
+        limited = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
+
+    assert limited.status_code == 429
+
+
+async def test_rate_limit_can_be_disabled(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        api_rate_limit_enabled=False,
+        api_rate_limit_requests=1,
+    )
+    async with _client(_repository(), tmp_path, settings=settings) as client:
+        responses = [
+            await client.get("/api/v1/prices", params={"ticker": "btc_usd"}) for _ in range(3)
+        ]
+
+    assert all(response.status_code == 200 for response in responses)
+    assert all("X-RateLimit-Limit" not in response.headers for response in responses)
 
 
 async def test_health_returns_503_on_socket_error(tmp_path: Path) -> None:

@@ -243,6 +243,10 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_DERIBIT_TIMEOUT_SECONDS` | `10` | Таймаут HTTP-запроса |
 | `APP_DERIBIT_MAX_ATTEMPTS` | `3` | Число попыток запроса |
 | `APP_DERIBIT_RETRY_BACKOFF_SECONDS` | `0.5` | База exponential backoff |
+| `APP_DERIBIT_MAX_RETRY_AFTER_SECONDS` | `30` | Верхняя граница ожидания по `Retry-After` |
+| `APP_API_RATE_LIMIT_ENABLED` | `true` | Включить rate limiting HTTP API |
+| `APP_API_RATE_LIMIT_REQUESTS` | `60` | Запросов на окно на один IP |
+| `APP_API_RATE_LIMIT_WINDOW_SECONDS` | `60` | Длина окна rate limiting |
 | `APP_COLLECT_INTERVAL_SECONDS` | `60` | Интервал Celery beat |
 | `APP_CELERY_BROKER_URL` | `filesystem://` | Брокер Celery |
 | `APP_CELERY_DATA_DIR` | `.celery` | Каталог filesystem-брокера |
@@ -261,8 +265,10 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
   запуска. Для любого общего стенда задайте стойкий `POSTGRES_PASSWORD`.
 - В DSN пароль подставляется без URL-кодирования; используйте URL-безопасный
   пароль или задайте `APP_DATABASE_URL` целиком.
-- У API нет аутентификации, авторизации и rate limiting — это не входило в
-  задание. Не публикуйте сервис в интернет без reverse proxy и защиты.
+- У API нет аутентификации и авторизации. Rate limiting реализован в памяти
+  процесса и не заменяет защиту на reverse proxy; при нескольких uvicorn
+  workers/репликах лимит будет отдельным для каждого процесса. Не публикуйте
+  сервис в интернет без reverse proxy и защиты.
 - Filesystem-брокер Celery не подходит для нескольких хостов и не переживает
   удаление контейнера; это осознанный компромисс ради двух контейнеров.
 - Healthcheck проверяет API, БД и статусы worker/beat, но не проверяет свежесть
@@ -368,6 +374,10 @@ Unit-тесты не требуют PostgreSQL и сети:
 неположительные значения; timestamp проверяется на целочисленность и диапазон
 signed 64-bit.
 
+При `429` клиент читает `Retry-After` (секунды или HTTP-date) и ждёт
+`max(backoff, retry_after)`, но не дольше `APP_DERIBIT_MAX_RETRY_AFTER_SECONDS`.
+Это не даёт одному ограниченному запросу заблокировать worker на часы.
+
 ### 4. Частичный сбой сбора
 
 BTC и ETH запрашиваются независимо. Если один запрос упал, успешная цена
@@ -413,6 +423,11 @@ CHECK-констрейнты запрещают неположительную �
   одна граница обязательна, иначе эндпоинт дублировал бы обычный список.
 - `latest` возвращает `404`, если данных нет, — это честнее пустого `200`.
 - Порядок — всегда от новых к старым.
+- API ограничен token bucket по IP клиента: по умолчанию 60 запросов на 60 секунд.
+  Ответы содержат `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+  `X-RateLimit-Reset`; при превышении — `429` и `Retry-After`. `/health`, `/docs`,
+  `/redoc` и `/openapi.json` исключены из лимита. Лимитер работает в памяти
+  процесса: для нескольких uvicorn workers/реплик нужен Redis или reverse proxy.
 
 ### 7. Celery и два контейнера
 
@@ -481,7 +496,7 @@ worker/beat через `supervisorctl`; если фоновые процессы
 
 ### 10. Тесты
 
-84 unit-теста используют стабы и in-memory-репозиторий, поэтому быстрые и не
+101 unit-тест использует стабы и in-memory-репозиторий, поэтому быстрые и не
 зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
 Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.
@@ -494,8 +509,8 @@ e2e-запуском Docker Compose.
 - Интеграционные тесты репозитория на реальном PostgreSQL (testcontainers) и CI.
 - Redis/RabbitMQ, отдельные deployment-ы для API/worker/beat, метрики и tracing.
 - Проверка свежести последнего тика в healthcheck и retention-политика.
-- Circuit breaker, учёт `Retry-After` и single-flight защита для Deribit.
-- Ограничение доступа к API, rate limiting, кэширование `latest`.
+- Circuit breaker и single-flight защита для Deribit.
+- Распределённый rate limiting (Redis/ reverse proxy) и кэширование `latest`.
 
 ## Публикация репозитория
 
