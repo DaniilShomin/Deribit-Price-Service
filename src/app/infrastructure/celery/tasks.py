@@ -2,26 +2,36 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 
 import aiohttp
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.application.dto import CollectionResult
 from app.application.errors import PriceCollectionError
+from app.application.ports import Clock
 from app.application.services import PriceCollectionService
 from app.core.config import Settings
 from app.domain.tickers import Ticker
 from app.infrastructure.celery.app import celery_app
 from app.infrastructure.celery.task_names import TaskName
-from app.infrastructure.clock import SystemClock
+from app.infrastructure.clock import FixedClock, SystemClock
 from app.infrastructure.db.repository import SqlAlchemyPriceRepository
 from app.infrastructure.db.session import create_database_engine, create_session_factory
 from app.infrastructure.deribit.client import DeribitIndexPriceClient
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_TICKERS: tuple[Ticker, ...] = (Ticker.BTC_USD, Ticker.ETH_USD)
+MAX_RETRY_COUNTDOWN_SECONDS = 60
 
-async def collect_prices_once(settings: Settings) -> CollectionResult:
+
+async def collect_prices_once(
+    settings: Settings,
+    *,
+    tickers: Sequence[Ticker] = DEFAULT_TICKERS,
+    clock: Clock | None = None,
+) -> CollectionResult:
     """Composition root for one collection run.
 
     Creates all resources for the run and disposes them afterwards. Task
@@ -46,8 +56,8 @@ async def collect_prices_once(settings: Settings) -> CollectionResult:
                 service = PriceCollectionService(
                     repository=SqlAlchemyPriceRepository(db_session),
                     provider=provider,
-                    clock=SystemClock(),
-                    tickers=(Ticker.BTC_USD, Ticker.ETH_USD),
+                    clock=clock or SystemClock(),
+                    tickers=tickers,
                 )
                 result = await service.collect()
                 await db_session.commit()
@@ -56,34 +66,70 @@ async def collect_prices_once(settings: Settings) -> CollectionResult:
         await engine.dispose()
 
 
-def _ensure_complete(result: CollectionResult) -> None:
-    """Raise when at least one ticker was not collected.
+def _selected_tickers(values: list[str] | None) -> tuple[Ticker, ...]:
+    """Return the tickers for this run, defaulting to the full set."""
+    if values is None:
+        return DEFAULT_TICKERS
+    return tuple(Ticker(value) for value in values)
 
-    The caller (Celery) retries the task. The retry is safe because duplicate
-    ``(ticker, timestamp)`` rows are ignored by the repository.
-    """
-    if not result.failed_tickers:
-        logger.info("Saved %d index price(s)", result.saved)
-        return
 
-    failed = ", ".join(ticker.value for ticker in result.failed_tickers)
-    logger.warning(
-        "Saved %d price(s); failed tickers: %s",
-        result.saved,
-        failed,
-    )
-    raise PriceCollectionError(f"Partial index price collection failure: {failed}")
+def _retry_countdown(retries: int) -> int:
+    """Exponential backoff between attempts, capped at one minute."""
+    return min(2**retries, MAX_RETRY_COUNTDOWN_SECONDS)
 
 
 @celery_app.task(
+    bind=True,
     name=TaskName.COLLECT_INDEX_PRICES.value,
-    autoretry_for=(PriceCollectionError, SQLAlchemyError),
-    retry_backoff=True,
-    retry_backoff_max=60,
-    retry_jitter=True,
     max_retries=3,
 )
-def collect_index_prices() -> None:
-    """Fetch and persist both index prices."""
-    result = asyncio.run(collect_prices_once(Settings()))
-    _ensure_complete(result)
+def collect_index_prices(
+    self,
+    tickers: list[str] | None = None,
+    timestamp: int | None = None,
+) -> None:
+    """Fetch and persist index prices.
+
+    A retry receives only the failed tickers and the timestamp of the original
+    run, so a permanently failing ticker does not create extra samples for the
+    tickers that already succeeded.
+    """
+    selected = _selected_tickers(tickers)
+    collected_at = timestamp if timestamp is not None else SystemClock().unix_timestamp()
+    try:
+        result = asyncio.run(
+            collect_prices_once(
+                Settings(),
+                tickers=selected,
+                clock=FixedClock(collected_at),
+            )
+        )
+    except (PriceCollectionError, SQLAlchemyError) as exc:
+        logger.warning(
+            "Collection attempt %d failed for %s: %s",
+            self.request.retries + 1,
+            ", ".join(ticker.value for ticker in selected),
+            exc,
+        )
+        raise self.retry(
+            exc=exc,
+            args=[[ticker.value for ticker in selected], collected_at],
+            countdown=_retry_countdown(self.request.retries),
+        ) from exc
+
+    if result.failed_tickers:
+        failed = [ticker.value for ticker in result.failed_tickers]
+        logger.warning(
+            "Saved %d price(s); failed tickers: %s; retrying only them",
+            result.saved,
+            ", ".join(failed),
+        )
+        raise self.retry(
+            exc=PriceCollectionError(
+                f"Partial index price collection failure: {', '.join(failed)}"
+            ),
+            args=[failed, collected_at],
+            countdown=_retry_countdown(self.request.retries),
+        )
+
+    logger.info("Saved %d index price(s)", result.saved)

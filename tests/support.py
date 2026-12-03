@@ -40,9 +40,10 @@ class InMemoryPriceRepository:
         self.last_page_args: dict[str, int | Ticker] | None = None
         self.last_period_args: dict[str, int | Ticker | None] | None = None
 
-    async def add_many(self, ticks: Sequence[PriceTick]) -> None:
+    async def add_many(self, ticks: Sequence[PriceTick]) -> int:
         self.added.extend(ticks)
         self.ticks.extend(ticks)
+        return len(ticks)
 
     async def get_page(self, ticker: Ticker, *, limit: int, offset: int) -> PricePage:
         self.last_page_args = {"ticker": ticker, "limit": limit, "offset": offset}

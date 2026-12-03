@@ -2,16 +2,59 @@
 
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.application.dto import CollectionResult
 from app.application.errors import PriceCollectionError
 from app.core.config import Settings
 from app.domain.tickers import Ticker
+from app.infrastructure.celery import tasks
 from app.infrastructure.celery.app import create_celery_app
 from app.infrastructure.celery.task_names import TaskName
-from app.infrastructure.celery.tasks import _ensure_complete
+from app.infrastructure.celery.tasks import (
+    _retry_countdown,
+    _selected_tickers,
+    collect_index_prices,
+)
+
+
+class RetryRequestedError(Exception):
+    """Raised by the fake task.retry to stop execution in tests."""
+
+
+def _capture_retry(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    def fake_retry(**kwargs: Any) -> None:
+        captured.update(kwargs)
+        raise RetryRequestedError
+
+    monkeypatch.setattr(collect_index_prices, "retry", fake_retry)
+    return captured
+
+
+def _install_fake_collection(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: CollectionResult | Exception,
+) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    async def fake_collect(
+        settings: Settings,
+        *,
+        tickers: tuple[Ticker, ...],
+        clock: Any,
+    ) -> CollectionResult:
+        calls.append({"tickers": tuple(tickers), "clock": clock})
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(tasks, "collect_prices_once", fake_collect)
+    return calls
 
 
 def test_beat_schedule_collects_prices_every_configured_interval(tmp_path: Path) -> None:
@@ -43,16 +86,90 @@ def test_filesystem_broker_directories_are_created(tmp_path: Path) -> None:
 
 
 def test_collection_task_is_registered() -> None:
-    from app.infrastructure.celery import tasks  # noqa: F401
     from app.infrastructure.celery.app import celery_app
 
     assert TaskName.COLLECT_INDEX_PRICES.value in celery_app.tasks
 
 
-def test_complete_collection_does_not_raise() -> None:
-    _ensure_complete(CollectionResult(saved=2, failed_tickers=()))
+def test_retry_backoff_is_exponential_and_capped() -> None:
+    assert [_retry_countdown(attempt) for attempt in range(8)] == [1, 2, 4, 8, 16, 32, 60, 60]
 
 
-def test_partial_collection_raises_for_celery_retry() -> None:
-    with pytest.raises(PriceCollectionError, match="eth_usd"):
-        _ensure_complete(CollectionResult(saved=1, failed_tickers=(Ticker.ETH_USD,)))
+def test_selected_tickers_default_to_the_full_set() -> None:
+    assert _selected_tickers(None) == (Ticker.BTC_USD, Ticker.ETH_USD)
+    assert _selected_tickers(["eth_usd"]) == (Ticker.ETH_USD,)
+
+
+def test_complete_collection_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _install_fake_collection(
+        monkeypatch,
+        CollectionResult(saved=2, failed_tickers=()),
+    )
+    _capture_retry(monkeypatch)
+
+    collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert calls[0]["tickers"] == (Ticker.BTC_USD, Ticker.ETH_USD)
+    assert calls[0]["clock"].unix_timestamp() == 1_700_000_123
+
+
+def test_retry_run_collects_only_the_requested_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_fake_collection(
+        monkeypatch,
+        CollectionResult(saved=1, failed_tickers=()),
+    )
+    _capture_retry(monkeypatch)
+
+    collect_index_prices.run(tickers=["eth_usd"], timestamp=1_700_000_123)
+
+    assert calls[0]["tickers"] == (Ticker.ETH_USD,)
+    assert calls[0]["clock"].unix_timestamp() == 1_700_000_123
+
+
+def test_partial_failure_retries_only_failed_tickers_at_original_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_fake_collection(
+        monkeypatch,
+        CollectionResult(saved=1, failed_tickers=(Ticker.ETH_USD,)),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert calls[0]["tickers"] == (Ticker.BTC_USD, Ticker.ETH_USD)
+    assert calls[0]["clock"].unix_timestamp() == 1_700_000_123
+    assert captured["args"] == [["eth_usd"], 1_700_000_123]
+    assert captured["countdown"] == 1
+    assert isinstance(captured["exc"], PriceCollectionError)
+
+
+def test_total_failure_retries_the_same_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _install_fake_collection(
+        monkeypatch,
+        PriceCollectionError("Could not fetch any index price"),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(tickers=["eth_usd"], timestamp=1_700_000_123)
+
+    assert calls[0]["tickers"] == (Ticker.ETH_USD,)
+    assert captured["args"] == [["eth_usd"], 1_700_000_123]
+
+
+def test_database_failure_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        SQLAlchemyError("database is down"),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert captured["args"] == [["btc_usd", "eth_usd"], 1_700_000_123]
+    assert isinstance(captured["exc"], SQLAlchemyError)

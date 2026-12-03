@@ -24,8 +24,12 @@ class IndexPriceProvider(Protocol):
 class PriceRepository(Protocol):
     """Persistence contract for price ticks."""
 
-    async def add_many(self, ticks: Sequence[PriceTick]) -> None:
-        """Stage ticks in the current transaction (the caller commits)."""
+    async def add_many(self, ticks: Sequence[PriceTick]) -> int:
+        """Insert ticks and return the number of rows actually inserted.
+
+        Duplicates are ignored by the database. The caller commits the
+        transaction.
+        """
 
     async def get_page(self, ticker: Ticker, *, limit: int, offset: int) -> PricePage:
         """Return ticks for a ticker, newest first."""

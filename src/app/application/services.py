@@ -37,8 +37,8 @@ class PriceCollectionService:
         """Fetch all configured prices concurrently and persist successful ones.
 
         A failure for one ticker does not discard prices fetched for the other
-        tickers. If every request fails, an error is raised so Celery can retry
-        the whole task.
+        tickers. If every request fails, an error is raised so Celery can
+        retry the failed fetch.
         """
         results = await asyncio.gather(
             *(self._provider.get_index_price(ticker) for ticker in self._tickers),
@@ -65,14 +65,13 @@ class PriceCollectionService:
                 continue
             ticks.append(PriceTick(ticker=ticker, price=result, timestamp=timestamp))
 
-        if ticks:
-            await self._repository.add_many(ticks)
+        saved = await self._repository.add_many(ticks) if ticks else 0
 
         if not ticks:
             failed = ", ".join(ticker.value for ticker in failed_tickers)
             raise PriceCollectionError(f"Could not fetch any index price: {failed}")
 
-        return CollectionResult(saved=len(ticks), failed_tickers=tuple(failed_tickers))
+        return CollectionResult(saved=saved, failed_tickers=tuple(failed_tickers))
 
 
 class PriceQueryService:

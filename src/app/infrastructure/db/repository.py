@@ -19,9 +19,9 @@ class SqlAlchemyPriceRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def add_many(self, ticks: Sequence[PriceTick]) -> None:
+    async def add_many(self, ticks: Sequence[PriceTick]) -> int:
         if not ticks:
-            return
+            return 0
 
         values = [
             {
@@ -35,8 +35,10 @@ class SqlAlchemyPriceRepository:
             insert(PriceTickModel)
             .values(values)
             .on_conflict_do_nothing(index_elements=["ticker", "timestamp"])
+            .returning(PriceTickModel.id)
         )
-        await self._session.execute(statement)
+        result = await self._session.execute(statement)
+        return len(result.scalars().all())
 
     async def get_page(self, ticker: Ticker, *, limit: int, offset: int) -> PricePage:
         return await self._fetch_page(
