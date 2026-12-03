@@ -1,0 +1,58 @@
+name: deribit-price-service
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-price_service}
+      POSTGRES_USER: ${POSTGRES_USER:-price_service}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-price_service}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-price_service} -d ${POSTGRES_DB:-price_service}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-price_service}:${POSTGRES_PASSWORD:-price_service}@db:5432/${POSTGRES_DB:-price_service}
+      APP_LOG_LEVEL: ${APP_LOG_LEVEL:-INFO}
+      APP_DERIBIT_BASE_URL: ${APP_DERIBIT_BASE_URL:-https://www.deribit.com/api/v2}
+      APP_DERIBIT_TIMEOUT_SECONDS: ${APP_DERIBIT_TIMEOUT_SECONDS:-10}
+      APP_DERIBIT_MAX_ATTEMPTS: ${APP_DERIBIT_MAX_ATTEMPTS:-3}
+      APP_DERIBIT_RETRY_BACKOFF_SECONDS: ${APP_DERIBIT_RETRY_BACKOFF_SECONDS:-0.5}
+      APP_COLLECT_INTERVAL_SECONDS: ${APP_COLLECT_INTERVAL_SECONDS:-60}
+      APP_CELERY_BROKER_URL: filesystem://
+      APP_CELERY_DATA_DIR: /var/lib/celery
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

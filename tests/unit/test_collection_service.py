@@ -1,0 +1,93 @@
+"""Tests for the price collection service."""
+
+from decimal import Decimal
+
+import pytest
+
+from app.application.dto import CollectionResult
+from app.application.errors import PriceCollectionError
+from app.application.services import PriceCollectionService
+from app.domain.entities import PriceTick
+from app.domain.tickers import Ticker
+from tests.support import FakeClock, InMemoryPriceRepository, StubIndexPriceProvider
+
+
+def _service(
+    provider: StubIndexPriceProvider,
+    repository: InMemoryPriceRepository,
+    clock: FakeClock,
+    *,
+    tickers: tuple[Ticker, ...] = (Ticker.BTC_USD, Ticker.ETH_USD),
+) -> PriceCollectionService:
+    return PriceCollectionService(
+        repository=repository,
+        provider=provider,
+        clock=clock,
+        tickers=tickers,
+    )
+
+
+async def test_collect_saves_both_prices_with_one_timestamp() -> None:
+    repository = InMemoryPriceRepository()
+    clock = FakeClock(timestamp=1_700_000_123)
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: Decimal("54358.74"),
+            Ticker.ETH_USD: Decimal("1619.59"),
+        }
+    )
+
+    result = await _service(provider, repository, clock).collect()
+
+    assert result == CollectionResult(saved=2, failed_tickers=())
+    assert repository.added == [
+        PriceTick(ticker=Ticker.BTC_USD, price=Decimal("54358.74"), timestamp=1_700_000_123),
+        PriceTick(ticker=Ticker.ETH_USD, price=Decimal("1619.59"), timestamp=1_700_000_123),
+    ]
+    assert clock.calls == 1
+    assert provider.calls == [Ticker.BTC_USD, Ticker.ETH_USD]
+
+
+async def test_collect_keeps_successful_price_when_other_request_fails() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: Decimal("54358.74"),
+            Ticker.ETH_USD: RuntimeError("deribit is down"),
+        }
+    )
+
+    result = await _service(provider, repository, FakeClock()).collect()
+
+    assert result == CollectionResult(saved=1, failed_tickers=(Ticker.ETH_USD,))
+    assert [tick.ticker for tick in repository.added] == [Ticker.BTC_USD]
+
+
+async def test_collect_raises_when_every_request_fails() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: RuntimeError("boom"),
+            Ticker.ETH_USD: RuntimeError("boom"),
+        }
+    )
+
+    with pytest.raises(PriceCollectionError, match="btc_usd, eth_usd"):
+        await _service(provider, repository, FakeClock()).collect()
+
+    assert repository.added == []
+
+
+async def test_collect_requires_at_least_one_ticker() -> None:
+    with pytest.raises(ValueError, match="at least one ticker"):
+        _service(StubIndexPriceProvider({}), InMemoryPriceRepository(), FakeClock(), tickers=())
+
+
+async def test_collect_requires_unique_tickers() -> None:
+    with pytest.raises(ValueError, match="unique"):
+        _service(
+            StubIndexPriceProvider({}),
+            InMemoryPriceRepository(),
+            FakeClock(),
+            tickers=(Ticker.BTC_USD, Ticker.BTC_USD),
+        )

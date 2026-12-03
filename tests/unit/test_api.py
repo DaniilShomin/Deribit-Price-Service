@@ -1,0 +1,159 @@
+"""API contract tests with an in-memory repository."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+import pytest
+
+from app.api.dependencies import get_price_repository
+from app.core.config import Settings
+from app.domain.entities import PriceTick
+from app.domain.tickers import Ticker
+from app.main import create_app
+from tests.support import InMemoryPriceRepository
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        database_url="postgresql+asyncpg://test:test@localhost:5432/test",
+        celery_data_dir=tmp_path / "celery",
+        log_level="WARNING",
+        environment="test",
+    )
+
+
+@asynccontextmanager
+async def _client(
+    repository: InMemoryPriceRepository,
+    tmp_path: Path,
+) -> AsyncIterator[httpx.AsyncClient]:
+    application = create_app(_settings(tmp_path))
+    application.dependency_overrides[get_price_repository] = lambda: repository
+    transport = httpx.ASGITransport(app=application)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+def _repository() -> InMemoryPriceRepository:
+    return InMemoryPriceRepository(
+        [
+            PriceTick(ticker=Ticker.BTC_USD, price=Decimal("100.5"), timestamp=1_000),
+            PriceTick(ticker=Ticker.BTC_USD, price=Decimal("200.5"), timestamp=2_000),
+            PriceTick(ticker=Ticker.ETH_USD, price=Decimal("10.5"), timestamp=1_500),
+        ]
+    )
+
+
+async def test_list_prices_requires_ticker(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices")
+
+    assert response.status_code == 422
+
+
+async def test_list_prices_returns_ticker_data_newest_first(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [
+            {"ticker": "btc_usd", "price": 200.5, "timestamp": 2_000},
+            {"ticker": "btc_usd", "price": 100.5, "timestamp": 1_000},
+        ],
+        "total": 2,
+        "limit": 100,
+        "offset": 0,
+    }
+
+
+async def test_list_prices_supports_pagination(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd", "limit": 1, "offset": 1},
+        )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert payload["items"] == [{"ticker": "btc_usd", "price": 100.5, "timestamp": 1_000}]
+    assert payload["total"] == 2
+    assert payload["limit"] == 1
+    assert payload["offset"] == 1
+
+
+async def test_latest_price_returns_newest_tick(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices/latest", params={"ticker": "btc_usd"})
+
+    assert response.status_code == 200
+    assert response.json() == {"ticker": "btc_usd", "price": 200.5, "timestamp": 2_000}
+
+
+async def test_latest_price_requires_ticker(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices/latest")
+
+    assert response.status_code == 422
+
+
+async def test_latest_price_returns_404_when_no_data(tmp_path: Path) -> None:
+    async with _client(InMemoryPriceRepository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices/latest", params={"ticker": "eth_usd"})
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "No prices found for ticker 'eth_usd'"
+
+
+async def test_by_date_filters_inclusive_range(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"ticker": "btc_usd", "from": 1_500, "to": 2_000},
+        )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert [item["timestamp"] for item in payload["items"]] == [2_000]
+    assert payload["total"] == 1
+
+
+async def test_by_date_requires_at_least_one_bound(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"ticker": "btc_usd"},
+        )
+
+    assert response.status_code == 422
+
+
+async def test_by_date_rejects_inverted_range(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"ticker": "btc_usd", "from": 2_000, "to": 1_000},
+        )
+
+    assert response.status_code == 422
+
+
+async def test_unknown_ticker_is_rejected(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices", params={"ticker": "sol_usd"})
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("limit", [0, 1001])
+async def test_limit_is_validated(tmp_path: Path, limit: int) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd", "limit": limit},
+        )
+
+    assert response.status_code == 422
