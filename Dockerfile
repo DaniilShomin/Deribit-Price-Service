@@ -42,4 +42,7 @@ USER app
 
 EXPOSE 8000
 
+HEALTHCHECK --interval=15s --timeout=15s --start-period=25s --retries=5 \
+    CMD ["/app/docker/healthcheck.sh"]
+
 ENTRYPOINT ["/app/docker/entrypoint.sh"]

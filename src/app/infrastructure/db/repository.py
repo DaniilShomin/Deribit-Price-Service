@@ -93,6 +93,10 @@ class SqlAlchemyPriceRepository:
         limit: int,
         offset: int,
     ) -> PricePage:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        if offset < 0:
+            raise ValueError("offset must not be negative")
         count_statement = select(func.count()).select_from(PriceTickModel).where(*conditions)
         total = int(await self._session.scalar(count_statement) or 0)
 

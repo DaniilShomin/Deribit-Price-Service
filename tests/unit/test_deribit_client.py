@@ -3,6 +3,7 @@
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import formatdate
 
@@ -189,7 +190,7 @@ async def test_non_retryable_4xx_is_not_retried() -> None:
             max_attempts=3,
             retry_backoff_seconds=0,
         )
-        with pytest.raises(DeribitClientError):
+        with pytest.raises(DeribitClientError, match="after 1 attempt"):
             await client.get_index_price(Ticker.BTC_USD)
 
     assert attempts == 1
@@ -224,22 +225,38 @@ async def test_retry_after_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert delays[0] == 5.0
 
 
-def test_parse_retry_after_accepts_http_date() -> None:
-    future = formatdate(time.time() + 30, usegmt=True)
+def test_parse_retry_after_accepts_http_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixed_now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, _tz: object = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("app.infrastructure.deribit.client.datetime", FrozenDatetime)
+    future = formatdate(fixed_now.timestamp() + 30, usegmt=True)
 
     value = _parse_retry_after(future)
 
-    assert value is not None
-    assert 20 <= value <= 30
+    assert value == 30.0
 
 
-def test_parse_retry_after_accepts_naive_http_date_as_utc() -> None:
-    future = time.strftime("%a, %d %b %Y %H:%M:%S", time.gmtime(time.time() + 30))
+def test_parse_retry_after_accepts_naive_http_date_as_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, _tz: object = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("app.infrastructure.deribit.client.datetime", FrozenDatetime)
+    future = time.strftime("%a, %d %b %Y %H:%M:%S", time.gmtime(fixed_now.timestamp() + 30))
 
     value = _parse_retry_after(future)
 
-    assert value is not None
-    assert 20 <= value <= 30
+    assert value == 30.0
 
 
 @pytest.mark.parametrize(

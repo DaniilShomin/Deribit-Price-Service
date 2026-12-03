@@ -94,6 +94,7 @@ class DeribitIndexPriceClient:
             DeribitClientError: if all attempts fail or the response is invalid.
         """
         last_error: DeribitClientError | None = None
+        attempts_made = 0
         url = f"{self._base_url}/public/get_index_price"
         params = {"index_name": ticker.value}
 
@@ -113,6 +114,7 @@ class DeribitIndexPriceClient:
                 return price
             except DeribitClientError as exc:
                 last_error = exc
+                attempts_made = attempt
                 if attempt == self._max_attempts or not exc.retryable:
                     break
                 delay = self._retry_backoff_seconds * (2 ** (attempt - 1))
@@ -138,7 +140,8 @@ class DeribitIndexPriceClient:
                     await asyncio.sleep(delay)
 
         message = (
-            f"Could not fetch {ticker.value} from Deribit after {self._max_attempts} attempt(s)"
+            f"Could not fetch {ticker.value} from Deribit after "
+            f"{attempts_made or self._max_attempts} attempt(s)"
         )
         retry_after = getattr(last_error, "retry_after", None)
         retryable = getattr(last_error, "retryable", True)

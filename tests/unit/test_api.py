@@ -82,6 +82,8 @@ async def test_list_prices_returns_ticker_data_newest_first(tmp_path: Path) -> N
         response = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
 
     assert response.status_code == 200
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
     assert response.json() == {
         "items": [
             {"ticker": "btc_usd", "price": 200.5, "timestamp": 2_000},

@@ -25,15 +25,26 @@ def _filesystem_transport_options(data_dir: Path) -> dict[str, object]:
     deployment at two containers (application and database) as required by the
     assignment. For a production deployment use Redis or RabbitMQ instead.
     """
-    data_dir.mkdir(parents=True, exist_ok=True)
-    control_dir = data_dir / "control"
-    control_dir.mkdir(parents=True, exist_ok=True)
     return {
         "data_folder_in": str(data_dir),
         "data_folder_out": str(data_dir),
-        "control_folder": str(control_dir),
+        "control_folder": str(data_dir / "control"),
         "store_processed": False,
     }
+
+
+def ensure_filesystem_directories(settings: Settings) -> None:
+    """Create broker directories for the processes that actually use them.
+
+    Importing the Celery application must not touch the filesystem: tests and
+    read-only CLI commands should be able to import it anywhere. The container
+    entrypoint and local Make targets call this function explicitly instead.
+    """
+    if not settings.celery_broker_url.startswith("filesystem://"):
+        return
+    data_dir = settings.celery_data_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "control").mkdir(parents=True, exist_ok=True)
 
 
 def create_celery_app(settings: Settings) -> Celery:

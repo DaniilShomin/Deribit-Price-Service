@@ -9,7 +9,7 @@ from app.application.errors import PriceCollectionError
 from app.application.services import PriceCollectionService
 from app.domain.entities import PriceTick
 from app.domain.tickers import Ticker
-from app.infrastructure.deribit.client import DeribitRateLimitError
+from app.infrastructure.deribit.client import DeribitClientError, DeribitRateLimitError
 from tests.support import FakeClock, InMemoryPriceRepository, StubIndexPriceProvider
 
 
@@ -80,6 +80,52 @@ async def test_collect_propagates_retry_after_from_partial_failure() -> None:
         failed_tickers=(Ticker.ETH_USD,),
         retry_after_seconds=30.0,
     )
+
+
+async def test_collect_marks_partial_failure_non_retryable_when_provider_says_so() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: Decimal("54358.74"),
+            Ticker.ETH_USD: DeribitClientError("bad request", retryable=False),
+        }
+    )
+
+    result = await _service(provider, repository, FakeClock()).collect()
+
+    assert result.failed_tickers == (Ticker.ETH_USD,)
+    assert result.retryable is False
+
+
+async def test_collect_marks_total_failure_non_retryable_when_all_errors_are_permanent() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: DeribitClientError("forbidden", retryable=False),
+            Ticker.ETH_USD: DeribitClientError("not found", retryable=False),
+        }
+    )
+
+    with pytest.raises(PriceCollectionError) as error:
+        await _service(provider, repository, FakeClock()).collect()
+
+    assert error.value.retryable is False
+    assert repository.added == []
+
+
+async def test_collect_retries_when_at_least_one_failure_is_transient() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: DeribitClientError("forbidden", retryable=False),
+            Ticker.ETH_USD: RuntimeError("temporary network failure"),
+        }
+    )
+
+    with pytest.raises(PriceCollectionError) as error:
+        await _service(provider, repository, FakeClock()).collect()
+
+    assert error.value.retryable is True
 
 
 async def test_collect_uses_largest_retry_after_when_every_request_fails() -> None:

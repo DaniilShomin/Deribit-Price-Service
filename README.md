@@ -18,7 +18,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 - Структурированные логи с `request_id`/`task_id`, длительностями и причинами retry.
 - Token-bucket rate limiting API и корректная обработка `Retry-After` от Deribit.
 - Миграции Alembic, автоматическое применение при старте контейнера.
-- Unit-тесты без внешних зависимостей (БД и Deribit не нужны).
+- Unit-тесты без внешних зависимостей и опциональные интеграционные тесты PostgreSQL.
 - Docker Compose из **двух контейнеров**: приложение и PostgreSQL.
 - OpenAPI-документация: `/docs`, `/redoc`, `/openapi.json`.
 
@@ -209,7 +209,9 @@ GET /api/v1/prices/latest?ticker=btc_usd
 {"ticker": "btc_usd", "price": 54358.74, "timestamp": 1796316120}
 ```
 
-Если по тикеру ещё нет данных — `404`.
+Если по тикеру ещё нет данных — `404`. В JSON цена отдаётся числом (`float`),
+поэтому значения с более чем 15–16 значащими цифрами могут потерять точность;
+в БД и домене цена хранится как `NUMERIC(20, 8)` / `Decimal`.
 
 ### Получение цены с фильтром по дате
 
@@ -254,6 +256,9 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_COLLECT_INTERVAL_SECONDS` | `60` | Интервал Celery beat |
 | `APP_CELERY_BROKER_URL` | `filesystem://` | Брокер Celery |
 | `APP_CELERY_DATA_DIR` | `.celery` | Каталог filesystem-брокера |
+| `APP_ENVIRONMENT` | `local` | Метка окружения: `local`, `staging`, `production`, `test` |
+| `APP_APP_NAME` | `Deribit Price Service` | Название сервиса в OpenAPI |
+| `APP_APP_VERSION` | `1.0.0` | Версия сервиса в OpenAPI и `User-Agent` |
 | `APP_LOG_LEVEL` | `INFO` | Уровень логирования API, worker и beat |
 | `APP_LOG_FORMAT` | `console` | Формат логов: `console` или `json`; в Compose по умолчанию `json` |
 
@@ -274,7 +279,10 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
   процесса и не заменяет защиту на reverse proxy; при нескольких uvicorn
   workers/репликах лимит будет отдельным для каждого процесса. `/health`
   лимитируется как обычный endpoint, а `/docs`, `/redoc`, `/openapi.json` и
-  `/docs/oauth2-redirect` — нет. За прокси задайте `FORWARDED_ALLOW_IPS` с IP
+  `/docs/oauth2-redirect` — нет. Внутренний Docker healthcheck идёт с
+  `127.0.0.1`; внешняя проба через тот же IP, что и API, делит с ним бюджет и
+  после исчерпания может получить `429`. Для внешнего мониторинга используйте
+  отдельный бюджет/reverse proxy. За прокси задайте `FORWARDED_ALLOW_IPS` с IP
   доверенного прокси: иначе все клиенты будут делить один бакет, а `*` позволит
   подделывать `X-Forwarded-For`. Не публикуйте сервис в интернет без reverse
   proxy и защиты.
@@ -283,8 +291,11 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 - Healthcheck проверяет API, БД и статусы worker/beat, но не проверяет свежесть
   последнего тика. Для production нужен алерт на возраст данных.
 - Нет retention-политики: таблица растёт примерно на 2 строки в минуту.
-- Интеграционные тесты с реальным PostgreSQL не автоматизированы; SQL-слой
-  проверяется e2e-запуском Compose.
+- Интеграционные тесты PostgreSQL опциональны и запускаются только с
+  `TEST_DATABASE_URL`; обязательный `make test` их пропускает.
+- Docker не перезапускает контейнер, ставший `unhealthy`; после исчерпания
+  `startretries` Supervisor оставляет процесс в FATAL. Нужен внешний autoheal
+  или оркестратор.
 
 ## Локальная разработка
 
@@ -303,16 +314,15 @@ uv run uvicorn app.main:create_app --factory --reload --no-access-log
 `APP_DATABASE_URL` из `.env.example` указывает на `localhost:5432`, поэтому API
 на хосте видит БД из контейнера.
 
-Celery worker и beat запускаются отдельными процессами (оба должны работать из
-корня репозитория, чтобы использовать общий каталог `.celery`):
+Celery worker и beat запускаются отдельными процессами из корня репозитория,
+чтобы использовать общий каталог `.celery`:
 
 ```bash
 # терминал 1
-uv run celery -A app.infrastructure.celery:celery_app worker --loglevel=INFO
+make worker   # создаёт .celery/control, запускает worker с --concurrency=1
 
 # терминал 2
-uv run celery -A app.infrastructure.celery:celery_app beat \
-  --loglevel=INFO --schedule=.celery/celerybeat-schedule
+make beat
 ```
 
 Ручной запуск одной задачи:
@@ -333,20 +343,38 @@ uv run alembic revision --autogenerate -m "describe change"
 
 ```bash
 uv sync
-uv run pytest -q
+make test          # unit-тесты; integration без TEST_DATABASE_URL пропускаются
+make coverage      # 140 unit; с TEST_DATABASE_URL — 145 тестов и 97% покрытия
 uv run ruff check .
 uv run ruff format --check .
 ```
 
-Unit-тесты не требуют PostgreSQL и сети:
+`make test` запускает **140 unit-тестов** без PostgreSQL и сети:
 
-- сервис сбора: успешный сбор, частичный сбой, полный сбой, инварианты;
+- сервис сбора: успешный сбор, частичный сбой, полный сбой, `retryable`, инварианты;
 - сервис чтения: фильтры, пагинация, границы периода;
-- aiohttp-клиент: успешный ответ, retry, 429/503 `Retry-After`, cap, невалидные ответы (поднимается локальный aiohttp TestServer);
-- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422, 500 + `X-Request-ID`, 429 и rate-limit headers;
-- Celery: расписание, регистрация задачи, retry только упавших тикеров, `retry_after`, OSError/БД;
+- aiohttp-клиент: успешный ответ, retry, 408/425/429/503 `Retry-After`, cap, фактическое число попыток, невалидные ответы (поднимается локальный aiohttp TestServer);
+- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422, 500 + `X-Request-ID`, 429, rate-limit и security headers;
+- Celery: расписание, регистрация задачи, retry только упавших тикеров, `retry_after`, отсутствие retry для неретраибельных ошибок, OSError/БД;
 - rate limiting: burst, refill, независимые ключи, переполнение таблицы и reclaim;
 - логирование: JSON/console formatters, contextvars, санитизация Unicode-пути.
+
+Опциональные **интеграционные тесты** проверяют SQL-репозиторий, миграции
+Alembic (дедупликация, удаление отрицательных timestamp, CHECK-констрейнт),
+lifespan FastAPI и `/health` на реальном PostgreSQL. Нужна отдельная
+одноразовая база — тесты делают `downgrade base` / `upgrade head` и очищают
+таблицу:
+
+```bash
+POSTGRES_PORT=55432 docker compose up -d db
+docker compose exec -T db createdb -U price_service price_service_test
+TEST_DATABASE_URL='postgresql+asyncpg://price_service:price_service@127.0.0.1:55432/price_service_test' \
+  make test-integration
+```
+
+Покрытие воспроизводится командой `make coverage` (`pytest-cov` в dev-группе).
+Без интеграционной БД — 94% и `repository.py` 65%; с ней — **97%** и
+`repository.py` 98%.
 
 ## Design decisions
 
@@ -383,14 +411,16 @@ Unit-тесты не требуют PostgreSQL и сети:
 неположительные значения; timestamp проверяется на целочисленность и диапазон
 signed 64-bit.
 
-При `429` и `5xx` (включая `503`) клиент читает `Retry-After` (секунды или
-HTTP-date) и ждёт `max(backoff, retry_after)`, но не дольше
+При `408`, `425`, `429` и `5xx` (включая `503`) клиент читает `Retry-After`
+(секунды или HTTP-date) и ждёт `max(backoff, retry_after)`, но не дольше
 `APP_DERIBIT_MAX_RETRY_AFTER_SECONDS`. Это не даёт одному ограниченному запросу
 заблокировать worker на часы. Прочие `4xx` не повторяются: клиент сразу
 возвращает `DeribitClientError` с `retryable=False`. Максимальный `retry_after`
-передаётся через `CollectionResult`/`PriceCollectionError` в Celery, и
-`countdown` задачи берётся как `max(backoff, retry_after)` с тем же минутным
-cap.
+и флаг `retryable` передаются через `CollectionResult`/`PriceCollectionError` в
+Celery; `countdown` задачи берётся как `max(backoff, retry_after)` с тем же
+минутным cap. Если все ошибки неретраибельные, задача пишет `ERROR` и не
+запускает Celery-retry — следующий beat всё равно начнёт новый сбор через
+минуту. Счётчик в тексте ошибки показывает фактическое число HTTP-попыток.
 
 ### 4. Частичный сбой сбора
 
@@ -403,6 +433,13 @@ BTC и ETH запрашиваются независимо. Если один з
 если сбой произошёл после записи части батча. Если недоступен весь Deribit,
 повторяется тот же набор; после исчерпания попыток следующий beat начнёт новый
 сбор через минуту.
+
+Если провайдер вернул неретраибельный `4xx`, Celery-retry не запускается:
+задача логирует `Collection failed permanently` / `Collection partially failed
+permanently` на уровне `ERROR`. При смешанной ошибке (один тикер — постоянная
+ошибка, другой — временная) флаг остаётся `retryable=True`, потому что повтор
+может восстановить хотя бы часть данных; постоянный тикер просто снова попадёт
+в `failed`.
 
 ### 5. PostgreSQL, схема и индексы
 
@@ -462,7 +499,9 @@ RabbitMQ и не добавлять третью инфраструктуру.
 beat в отдельные сервисы, добавить Redis-сервис и Python-зависимость `redis`,
 после чего изменить `APP_CELERY_BROKER_URL` и состав `docker-compose.yml`.
 Архитектура это позволяет. Это осознанный trade-off ради требований тестового
-задания, а не «лучшая практика на все случаи».
+задания, а не «лучшая практика на все случаи». Локальные `make worker` и
+`make beat` создают `.celery/control` и запускают worker с `--concurrency=1`,
+чтобы несколько prefork-процессов не делили один filesystem-брокер.
 
 При остановке контейнера Supervisor останавливает процессы в порядке
 beat → worker → api (через `priority`), а не все одновременно. Это даёт beat
@@ -512,25 +551,34 @@ Deribit-клиент логирует успешные попытки на `DEBU
 
 Dockerfile многоступенчатый: зависимости ставятся через `uv sync --frozen` в
 builder, в runtime копируется только venv с установленным wheel. Контейнер
-запускается от непривилегированного пользователя `app`. Миграции выполняются в
-entrypoint до старта процессов. Supervisor перезапускает uvicorn, worker и beat
-при падении. Healthcheck проверяет доступность БД через API и статусы
-worker/beat через `supervisorctl`; если фоновые процессы ушли в FATAL,
-контейнер не останется «здоровым».
+запускается от непривилегированного пользователя `app`, с `no-new-privileges` и
+`cap_drop: ALL`; логи Compose ротируются. Миграции выполняются в entrypoint до
+старта процессов: `timeout 60` и до 5 попыток с паузой 5 секунд, чтобы зависший
+`alembic upgrade` не оставил контейнер в неопределённом состоянии. Supervisor
+перезапускает uvicorn, worker и beat при падении. Healthcheck проверяет
+доступность БД через API (внутренний timeout 12 секунд, внешний 15 секунд — с
+запасом относительно таймаутов БД) и статусы worker/beat через `supervisorctl`;
+если фоновые процессы ушли в FATAL, контейнер не останется «здоровым».
+
+Ограничение: Docker сам не перезапускает контейнер, который стал `unhealthy`;
+после `startretries` Supervisor оставляет процесс в FATAL. Для production нужен
+внешний supervisor/autoheal или оркестратор, который реагирует на health status.
 
 ### 10. Тесты
 
-128 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
+140 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
 зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
-Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.
-Это даёт проверку контрактов и обработки ошибок без хрупких интеграционных
-зависимостей. SQL-репозиторий и celery-задача дополнительно проверяются
+Отдельно покрыты `/health` (200/503), границы int64, нефинитные цены и
+отсутствие retry для неретраибельных ошибок. SQL-слой, миграции и lifespan
+дополнительно проверяются интеграционными тестами на реальном PostgreSQL
+(`TEST_DATABASE_URL`); они не входят в обязательный прогон и пропускаются без
+переменной окружения. Celery-задача по-прежнему дополнительно проверяется
 e2e-запуском Docker Compose.
 
 ### 11. Что можно улучшить дальше
 
-- Интеграционные тесты репозитория на реальном PostgreSQL (testcontainers) и CI.
+- CI с обязательным прогоном unit- и интеграционных тестов (testcontainers).
 - Redis/RabbitMQ, отдельные deployment-ы для API/worker/beat, метрики и tracing.
 - Проверка свежести последнего тика в healthcheck и retention-политика.
 - Circuit breaker и single-flight защита для Deribit.

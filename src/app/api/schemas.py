@@ -10,7 +10,7 @@ from app.domain.tickers import Ticker
 
 # asyncpg encodes Python integers as signed 64-bit values. Reject larger input
 # at the API boundary instead of letting it become a database OverflowError.
-_MAX_SIGNED_BIGINT = MAX_UNIX_TIMESTAMP
+_MAX_PAGE_OFFSET = 2**63 - 1
 
 
 class PageQuery(BaseModel):
@@ -21,7 +21,7 @@ class PageQuery(BaseModel):
     offset: int = Field(
         default=0,
         ge=0,
-        le=_MAX_SIGNED_BIGINT,
+        le=_MAX_PAGE_OFFSET,
         description="Number of rows to skip",
     )
 

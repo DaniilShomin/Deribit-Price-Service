@@ -23,6 +23,11 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   app:
     build:
@@ -31,7 +36,11 @@ services:
       db:
         condition: service_healthy
     environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-local}
+      APP_APP_NAME: ${APP_APP_NAME:-Deribit Price Service}
+      APP_APP_VERSION: ${APP_APP_VERSION:-1.0.0}
       APP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-price_service}:${POSTGRES_PASSWORD:-price_service}@db:5432/${POSTGRES_DB:-price_service}
+      APP_DATABASE_ECHO: ${APP_DATABASE_ECHO:-false}
       APP_DATABASE_POOL_SIZE: ${APP_DATABASE_POOL_SIZE:-5}
       APP_DATABASE_MAX_OVERFLOW: ${APP_DATABASE_MAX_OVERFLOW:-5}
       APP_DATABASE_CONNECT_TIMEOUT_SECONDS: ${APP_DATABASE_CONNECT_TIMEOUT_SECONDS:-5}
@@ -57,14 +66,21 @@ services:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     stop_grace_period: 150s
     healthcheck:
       test: ["CMD", "/app/docker/healthcheck.sh"]
       interval: 15s
-      timeout: 10s
+      timeout: 15s
       retries: 5
       start_period: 25s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   postgres_data:

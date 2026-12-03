@@ -27,6 +27,11 @@ _RATE_LIMIT_EXEMPT_PATHS = frozenset(
 # Client-supplied identifiers are echoed only when they are safe to log.
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _MAX_PATH_LENGTH = 200
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 def _resolve_request_id(value: str | None) -> str:
@@ -99,6 +104,7 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
                     )
                     headers = {
                         REQUEST_ID_HEADER: request_id,
+                        **_SECURITY_HEADERS,
                         **_rate_limit_headers(decision),
                         "Retry-After": str(decision.retry_after_seconds),
                     }
@@ -125,7 +131,7 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
                         ),
                     },
                 )
-                headers = {REQUEST_ID_HEADER: request_id}
+                headers = {REQUEST_ID_HEADER: request_id, **_SECURITY_HEADERS}
                 if decision is not None:
                     headers.update(_rate_limit_headers(decision))
                 return JSONResponse(
@@ -138,6 +144,8 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
                 rate_headers = _rate_limit_headers(decision)
                 for header, value in rate_headers.items():
                     response.headers[header] = value
+            for header, value in _SECURITY_HEADERS.items():
+                response.headers.setdefault(header, value)
 
             log_level = logging.DEBUG if path == "/health" else logging.INFO
             logger.log(

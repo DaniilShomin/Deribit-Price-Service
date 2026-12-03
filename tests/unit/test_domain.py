@@ -30,6 +30,11 @@ def test_price_tick_rejects_non_finite_price(price: Decimal) -> None:
         PriceTick(ticker=Ticker.BTC_USD, price=price, timestamp=1_700_000_000)
 
 
+def test_price_tick_requires_ticker_enum() -> None:
+    with pytest.raises(TypeError, match="Ticker"):
+        PriceTick(ticker="btc_usd", price=Decimal("1"), timestamp=1)  # type: ignore[arg-type]
+
+
 def test_price_tick_requires_decimal_price() -> None:
     with pytest.raises(TypeError, match="Decimal"):
         PriceTick(ticker=Ticker.BTC_USD, price=1.5, timestamp=1_700_000_000)  # type: ignore[arg-type]

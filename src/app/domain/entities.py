@@ -21,6 +21,8 @@ class PriceTick:
     timestamp: int
 
     def __post_init__(self) -> None:
+        if not isinstance(self.ticker, Ticker):
+            raise TypeError("ticker must be a Ticker")
         if not isinstance(self.price, Decimal):
             raise TypeError("price must be a Decimal")
         if not self.price.is_finite():

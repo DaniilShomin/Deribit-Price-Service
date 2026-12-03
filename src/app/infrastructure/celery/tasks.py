@@ -135,19 +135,29 @@ def collect_index_prices(
             )
         except (PriceCollectionError, SQLAlchemyError, OSError) as exc:
             retry_after = getattr(exc, "retry_after_seconds", None)
+            retryable = getattr(exc, "retryable", True) is not False
+            error_context = {
+                "tickers": ticker_values,
+                "timestamp": collected_at,
+                "attempt": attempt,
+                "duration_ms": _elapsed_ms(started),
+                "retry_after": retry_after,
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+            }
+            if not retryable:
+                logger.error(
+                    "Collection failed permanently: %s",
+                    exc,
+                    extra=error_context,
+                    exc_info=isinstance(exc, SQLAlchemyError),
+                )
+                return
             countdown = _retry_countdown(self.request.retries, retry_after)
             logger.warning(
                 "Collection failed; scheduling retry: %s",
                 exc,
-                extra={
-                    "tickers": ticker_values,
-                    "timestamp": collected_at,
-                    "attempt": attempt,
-                    "duration_ms": _elapsed_ms(started),
-                    "retry_after": retry_after,
-                    "error": str(exc),
-                    "error_type": type(exc).__name__,
-                },
+                extra=error_context,
                 exc_info=isinstance(exc, SQLAlchemyError),
             )
             raise self.retry(
@@ -159,18 +169,26 @@ def collect_index_prices(
         if result.failed_tickers:
             failed = [ticker.value for ticker in result.failed_tickers]
             retry_after = result.retry_after_seconds
+            retryable = getattr(result, "retryable", True) is not False
+            result_context = {
+                "saved": result.saved,
+                "failed": failed,
+                "tickers": ticker_values,
+                "timestamp": collected_at,
+                "attempt": attempt,
+                "duration_ms": _elapsed_ms(started),
+                "retry_after": retry_after,
+            }
+            if not retryable:
+                logger.error(
+                    "Collection partially failed permanently",
+                    extra=result_context,
+                )
+                return
             countdown = _retry_countdown(self.request.retries, retry_after)
             logger.warning(
                 "Collection partially failed; retrying failed tickers",
-                extra={
-                    "saved": result.saved,
-                    "failed": failed,
-                    "tickers": ticker_values,
-                    "timestamp": collected_at,
-                    "attempt": attempt,
-                    "duration_ms": _elapsed_ms(started),
-                    "retry_after": retry_after,
-                },
+                extra=result_context,
             )
             raise self.retry(
                 exc=PriceCollectionError(

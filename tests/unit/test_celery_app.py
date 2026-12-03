@@ -14,7 +14,11 @@ from app.application.errors import PriceCollectionError
 from app.core.config import Settings
 from app.domain.tickers import Ticker
 from app.infrastructure.celery import tasks
-from app.infrastructure.celery.app import _configure_celery_logging, create_celery_app
+from app.infrastructure.celery.app import (
+    _configure_celery_logging,
+    create_celery_app,
+    ensure_filesystem_directories,
+)
 from app.infrastructure.celery.task_names import TaskName
 from app.infrastructure.celery.tasks import (
     _retry_countdown,
@@ -73,7 +77,7 @@ def test_beat_schedule_collects_prices_every_configured_interval(tmp_path: Path)
     assert entry["schedule"] == timedelta(seconds=60)
 
 
-def test_filesystem_broker_directories_are_created(tmp_path: Path) -> None:
+def test_filesystem_broker_options_point_to_configured_directory(tmp_path: Path) -> None:
     settings = Settings(
         database_url="postgresql+asyncpg://test:test@localhost:5432/test",
         celery_data_dir=tmp_path / "celery",
@@ -82,9 +86,20 @@ def test_filesystem_broker_directories_are_created(tmp_path: Path) -> None:
 
     celery = create_celery_app(settings)
 
-    assert (tmp_path / "celery").is_dir()
-    assert (tmp_path / "celery" / "control").is_dir()
+    assert not (tmp_path / "celery").exists()
     assert celery.conf.broker_transport_options["data_folder_in"] == str(tmp_path / "celery")
+
+
+def test_filesystem_directories_are_created_explicitly(tmp_path: Path) -> None:
+    settings = Settings(
+        database_url="postgresql+asyncpg://test:test@localhost:5432/test",
+        celery_data_dir=tmp_path / "celery",
+        celery_broker_url="filesystem://",
+    )
+
+    ensure_filesystem_directories(settings)
+
+    assert (tmp_path / "celery" / "control").is_dir()
 
 
 def test_collection_task_is_registered() -> None:
@@ -156,6 +171,42 @@ def test_partial_failure_retries_only_failed_tickers_at_original_timestamp(
     assert captured["args"] == [["eth_usd"], 1_700_000_123]
     assert captured["countdown"] == 1
     assert isinstance(captured["exc"], PriceCollectionError)
+
+
+def test_permanent_total_failure_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        PriceCollectionError("bad request", retryable=False),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    collect_index_prices.run(tickers=["eth_usd"], timestamp=1_700_000_123)
+
+    assert captured == {}
+    assert "Collection failed permanently" in caplog.text
+
+
+def test_permanent_partial_failure_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        CollectionResult(
+            saved=1,
+            failed_tickers=(Ticker.ETH_USD,),
+            retryable=False,
+        ),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert captured == {}
+    assert "Collection partially failed permanently" in caplog.text
 
 
 def test_total_failure_retries_the_same_request(monkeypatch: pytest.MonkeyPatch) -> None:
