@@ -348,6 +348,8 @@ Unit-тесты не требуют PostgreSQL и сети:
 фабрика сессий создаются в `lifespan` FastAPI и живут в `app.state`; на каждый
 запрос создаётся сессия. Фоновая задача создаёт и закрывает ресурсы в рамках
 одного запуска (`collect_prices_once`). Настройки передаются конструкторами.
+Логирование — process-wide инфраструктурная настройка root logger, а не
+разделяемое бизнес-состояние.
 
 Единственное исключение — объект `celery_app`: его требует CLI Celery
 (`-A app.infrastructure.celery:celery_app`). Это framework-entrypoint, а не
