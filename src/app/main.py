@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app.api.health import health_router
+from app.api.middleware import add_request_logging
 from app.api.v1.router import api_router
 from app.application.errors import InvalidPeriodError
 from app.core.config import Settings
@@ -21,7 +22,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state, which makes the app easy to test with overridden dependencies.
     """
     resolved_settings = settings or Settings()
-    configure_logging(resolved_settings.log_level)
+    configure_logging(resolved_settings.log_level, resolved_settings.log_format)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -47,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.include_router(api_router, prefix="/api/v1")
     application.include_router(health_router)
+    add_request_logging(application)
 
     @application.exception_handler(InvalidPeriodError)
     async def handle_invalid_period(

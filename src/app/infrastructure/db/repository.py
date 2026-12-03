@@ -1,5 +1,7 @@
 """SQLAlchemy implementation of the price repository port."""
 
+import logging
+import time
 from collections.abc import Sequence
 from decimal import Decimal
 
@@ -11,6 +13,8 @@ from app.application.dto import PricePage
 from app.domain.entities import PriceTick
 from app.domain.tickers import Ticker
 from app.infrastructure.db.models import PriceTickModel
+
+logger = logging.getLogger(__name__)
 
 
 class SqlAlchemyPriceRepository:
@@ -37,8 +41,17 @@ class SqlAlchemyPriceRepository:
             .on_conflict_do_nothing(index_elements=["ticker", "timestamp"])
             .returning(PriceTickModel.id)
         )
+        started = time.perf_counter()
         result = await self._session.execute(statement)
-        return len(result.scalars().all())
+        inserted = len(result.scalars().all())
+        logger.debug(
+            "Price batch inserted",
+            extra={
+                "inserted": inserted,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+            },
+        )
+        return inserted
 
     async def get_page(self, ticker: Ticker, *, limit: int, offset: int) -> PricePage:
         return await self._fetch_page(

@@ -15,6 +15,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 - Три обязательных GET-эндпоинта с обязательным query-параметром `ticker`.
 - Пагинация, валидация тикера, временного диапазона и границ int64.
 - Healthcheck API, PostgreSQL и статусов Celery worker/beat.
+- Структурированные логи с `request_id`/`task_id`, длительностями и причинами retry.
 - Миграции Alembic, автоматическое применение при старте контейнера.
 - Unit-тесты без внешних зависимостей (БД и Deribit не нужны).
 - Docker Compose из **двух контейнеров**: приложение и PostgreSQL.
@@ -244,7 +245,8 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_COLLECT_INTERVAL_SECONDS` | `60` | Интервал Celery beat |
 | `APP_CELERY_BROKER_URL` | `filesystem://` | Брокер Celery |
 | `APP_CELERY_DATA_DIR` | `.celery` | Каталог filesystem-брокера |
-| `APP_LOG_LEVEL` | `INFO` | Уровень логирования API; Celery CLI запускается с `INFO` |
+| `APP_LOG_LEVEL` | `INFO` | Уровень логирования API, worker и beat |
+| `APP_LOG_FORMAT` | `console` | Формат логов: `console` или `json`; в Compose по умолчанию `json` |
 
 В Docker Compose `APP_DATABASE_URL` собирается из `POSTGRES_*` и указывает на
 хост `db`; переменные PostgreSQL задаются в `.env`.
@@ -439,7 +441,28 @@ beat → worker → api (через `priority`), а не все одноврем
 гарантируется. Для crash-safe доставки нужен Redis или RabbitMQ; это ещё одна
 причина вынести брокер из файловой системы в production.
 
-### 8. Контейнеризация
+### 8. Логирование
+
+Все процессы пишут в stdout через один обработчик. `APP_LOG_FORMAT=json`
+включает JSON-строки (в Compose это значение по умолчанию), `console` — читаемый
+формат для локального запуска. Celery worker и beat используют тот же
+`configure_logging` через сигнал `setup_logging`, поэтому прикладные логи API,
+worker и beat пишут в одном формате. Штатные access-логи uvicorn отключены,
+чтобы не дублировать записи middleware.
+
+Каждый HTTP-запрос получает `X-Request-ID`: валидный клиентский заголовок
+возвращается в ответе, отсутствующий или небезопасный заменяется UUID.
+Middleware логирует method, path, status и `duration_ms`; идентификатор
+автоматически попадает во все записи через `contextvars`.
+
+Celery-задача привязывает `task_id` и логирует старт, номер попытки, набор
+тикеров, исходный timestamp, `saved`/`failed` и `duration_ms`. При retry в логах
+видно, что повторяются только упавшие тикеры. Deribit-клиент логирует успешные
+попытки на `DEBUG` и повторы на `WARNING` с длительностью; репозиторий — сколько
+строк фактически вставлено. Метрик пока нет: для production следующий шаг —
+`/metrics`, алерт на возраст последнего тика и tracing.
+
+### 9. Контейнеризация
 
 Dockerfile многоступенчатый: зависимости ставятся через `uv sync --frozen` в
 builder, в runtime копируется только venv с установленным wheel. Контейнер
@@ -449,9 +472,9 @@ entrypoint до старта процессов. Supervisor перезапуск
 worker/beat через `supervisorctl`; если фоновые процессы ушли в FATAL,
 контейнер не останется «здоровым».
 
-### 9. Тесты
+### 10. Тесты
 
-73 unit-теста используют стабы и in-memory-репозиторий, поэтому быстрые и не
+80 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
 зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
 Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.
@@ -459,7 +482,7 @@ aiohttp-сервера, API — через ASGI-transport без реально�
 зависимостей. SQL-репозиторий и celery-задача дополнительно проверяются
 e2e-запуском Docker Compose.
 
-### 10. Что можно улучшить дальше
+### 11. Что можно улучшить дальше
 
 - Интеграционные тесты репозитория на реальном PostgreSQL (testcontainers) и CI.
 - Redis/RabbitMQ, отдельные deployment-ы для API/worker/beat, метрики и tracing.

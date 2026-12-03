@@ -4,9 +4,18 @@ from datetime import timedelta
 from pathlib import Path
 
 from celery import Celery
+from celery.signals import setup_logging
 
 from app.core.config import Settings
+from app.core.logging import configure_logging
 from app.infrastructure.celery.task_names import TaskName
+
+
+@setup_logging.connect
+def _configure_celery_logging(**_kwargs: object) -> None:
+    """Use the application's formatter instead of Celery's default one."""
+    settings = Settings()
+    configure_logging(settings.log_level, settings.log_format)
 
 
 def _filesystem_transport_options(data_dir: Path) -> dict[str, object]:

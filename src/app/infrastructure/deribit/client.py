@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -53,9 +54,19 @@ class DeribitIndexPriceClient:
         params = {"index_name": ticker.value}
 
         for attempt in range(1, self._max_attempts + 1):
+            started = time.perf_counter()
             try:
                 payload = await self._request_json(url, params)
-                return self._extract_index_price(payload, ticker)
+                price = self._extract_index_price(payload, ticker)
+                logger.debug(
+                    "Deribit request succeeded",
+                    extra={
+                        "ticker": ticker.value,
+                        "attempt": attempt,
+                        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                    },
+                )
+                return price
             except DeribitClientError as exc:
                 last_error = exc
                 if attempt == self._max_attempts:
@@ -68,7 +79,11 @@ class DeribitIndexPriceClient:
                     self._max_attempts,
                     exc,
                     delay,
-                    extra={"ticker": ticker.value, "attempt": attempt},
+                    extra={
+                        "ticker": ticker.value,
+                        "attempt": attempt,
+                        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                    },
                 )
                 if delay > 0:
                     await asyncio.sleep(delay)

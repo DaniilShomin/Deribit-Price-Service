@@ -239,6 +239,38 @@ async def test_health_returns_503_when_sqlalchemy_fails(tmp_path: Path) -> None:
     assert response.json()["detail"] == "Database is unavailable"
 
 
+async def test_request_id_is_echoed_back(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd"},
+            headers={"X-Request-ID": "req-123"},
+        )
+
+    assert response.headers["X-Request-ID"] == "req-123"
+
+
+async def test_request_id_is_generated_when_missing(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
+
+    request_id = response.headers["X-Request-ID"]
+    assert len(request_id) == 32
+    int(request_id, 16)
+
+
+async def test_unsafe_request_id_is_replaced(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd"},
+            headers={"X-Request-ID": "bad id with spaces"},
+        )
+
+    assert response.headers["X-Request-ID"] != "bad id with spaces"
+    assert len(response.headers["X-Request-ID"]) == 32
+
+
 async def test_health_returns_503_on_socket_error(tmp_path: Path) -> None:
     async with _client(
         _repository(),

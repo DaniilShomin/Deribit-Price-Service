@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 
 import aiohttp
@@ -12,6 +13,7 @@ from app.application.errors import PriceCollectionError
 from app.application.ports import Clock
 from app.application.services import PriceCollectionService
 from app.core.config import Settings
+from app.core.logging import bind_task_id
 from app.domain.tickers import Ticker
 from app.infrastructure.celery.app import celery_app
 from app.infrastructure.celery.task_names import TaskName
@@ -78,6 +80,10 @@ def _retry_countdown(retries: int) -> int:
     return min(2**retries, MAX_RETRY_COUNTDOWN_SECONDS)
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 2)
+
+
 @celery_app.task(
     bind=True,
     name=TaskName.COLLECT_INDEX_PRICES.value,
@@ -96,40 +102,73 @@ def collect_index_prices(
     """
     selected = _selected_tickers(tickers)
     collected_at = timestamp if timestamp is not None else SystemClock().unix_timestamp()
-    try:
-        result = asyncio.run(
-            collect_prices_once(
-                Settings(),
-                tickers=selected,
-                clock=FixedClock(collected_at),
+    task_id = str(self.request.id or "direct")
+    attempt = self.request.retries + 1
+    started = time.perf_counter()
+    ticker_names = ", ".join(ticker.value for ticker in selected)
+
+    with bind_task_id(task_id):
+        logger.info(
+            "Collection started",
+            extra={
+                "tickers": ticker_names,
+                "timestamp": collected_at,
+                "attempt": attempt,
+            },
+        )
+        try:
+            result = asyncio.run(
+                collect_prices_once(
+                    Settings(),
+                    tickers=selected,
+                    clock=FixedClock(collected_at),
+                )
             )
-        )
-    except (PriceCollectionError, SQLAlchemyError) as exc:
-        logger.warning(
-            "Collection attempt %d failed for %s: %s",
-            self.request.retries + 1,
-            ", ".join(ticker.value for ticker in selected),
-            exc,
-        )
-        raise self.retry(
-            exc=exc,
-            args=[[ticker.value for ticker in selected], collected_at],
-            countdown=_retry_countdown(self.request.retries),
-        ) from exc
+        except (PriceCollectionError, SQLAlchemyError) as exc:
+            logger.warning(
+                "Collection failed; scheduling retry",
+                extra={
+                    "tickers": ticker_names,
+                    "timestamp": collected_at,
+                    "attempt": attempt,
+                    "duration_ms": _elapsed_ms(started),
+                },
+                exc_info=exc,
+            )
+            raise self.retry(
+                exc=exc,
+                args=[[ticker.value for ticker in selected], collected_at],
+                countdown=_retry_countdown(self.request.retries),
+            ) from exc
 
-    if result.failed_tickers:
-        failed = [ticker.value for ticker in result.failed_tickers]
-        logger.warning(
-            "Saved %d price(s); failed tickers: %s; retrying only them",
-            result.saved,
-            ", ".join(failed),
-        )
-        raise self.retry(
-            exc=PriceCollectionError(
-                f"Partial index price collection failure: {', '.join(failed)}"
-            ),
-            args=[failed, collected_at],
-            countdown=_retry_countdown(self.request.retries),
-        )
+        if result.failed_tickers:
+            failed = [ticker.value for ticker in result.failed_tickers]
+            logger.warning(
+                "Collection partially failed; retrying failed tickers",
+                extra={
+                    "saved": result.saved,
+                    "failed": failed,
+                    "tickers": ticker_names,
+                    "timestamp": collected_at,
+                    "attempt": attempt,
+                    "duration_ms": _elapsed_ms(started),
+                },
+            )
+            raise self.retry(
+                exc=PriceCollectionError(
+                    f"Partial index price collection failure: {', '.join(failed)}"
+                ),
+                args=[failed, collected_at],
+                countdown=_retry_countdown(self.request.retries),
+            )
 
-    logger.info("Saved %d index price(s)", result.saved)
+        logger.info(
+            "Collection finished",
+            extra={
+                "saved": result.saved,
+                "tickers": ticker_names,
+                "timestamp": collected_at,
+                "attempt": attempt,
+                "duration_ms": _elapsed_ms(started),
+            },
+        )

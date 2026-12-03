@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     app_version: str = "1.0.0"
     environment: Literal["local", "staging", "production", "test"] = "local"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_format: Literal["console", "json"] = "console"
 
     database_url: str = (
         "postgresql+asyncpg://price_service:price_service@localhost:5432/price_service"
