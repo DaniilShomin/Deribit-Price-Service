@@ -84,6 +84,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 │   ├── api/                  # HTTP-слой
 │   │   ├── dependencies.py
 │   │   ├── health.py
+│   │   ├── middleware.py
 │   │   ├── schemas.py
 │   │   └── v1/prices.py
 │   ├── application/          # сценарии использования и порты
@@ -281,7 +282,7 @@ docker compose up -d db
 
 uv sync
 uv run alembic upgrade head
-uv run uvicorn app.main:create_app --factory --reload
+uv run uvicorn app.main:create_app --factory --reload --no-access-log
 ```
 
 `APP_DATABASE_URL` из `.env.example` указывает на `localhost:5432`, поэтому API
@@ -328,8 +329,9 @@ Unit-тесты не требуют PostgreSQL и сети:
 - сервис чтения: фильтры, пагинация, границы периода;
 - aiohttp-клиент: успешный ответ, retry, невалидные ответы (поднимается
   локальный aiohttp TestServer);
-- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422;
-- Celery: расписание раз в 60 секунд и регистрация задачи.
+- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422, 500 + `X-Request-ID`;
+- Celery: расписание, регистрация задачи, retry только упавших тикеров;
+- логирование: JSON/console formatters, contextvars, санитизация пути.
 
 ## Design decisions
 
@@ -443,24 +445,27 @@ beat → worker → api (через `priority`), а не все одноврем
 
 ### 8. Логирование
 
-Все процессы пишут в stdout через один обработчик. `APP_LOG_FORMAT=json`
+Приложение пишет в stdout через один обработчик. `APP_LOG_FORMAT=json`
 включает JSON-строки (в Compose это значение по умолчанию), `console` — читаемый
 формат для локального запуска. Celery worker и beat используют тот же
 `configure_logging` через сигнал `setup_logging`, поэтому прикладные логи API,
 worker и beat пишут в одном формате. Штатные access-логи uvicorn отключены,
-чтобы не дублировать записи middleware.
+чтобы не дублировать записи middleware. Служебные строки entrypoint, Alembic,
+supervisor и startup-логи uvicorn остаются в их собственном plain-text формате.
 
 Каждый HTTP-запрос получает `X-Request-ID`: валидный клиентский заголовок
 возвращается в ответе, отсутствующий или небезопасный заменяется UUID.
 Middleware логирует method, path, status и `duration_ms`; идентификатор
-автоматически попадает во все записи через `contextvars`.
+автоматически попадает во все записи через `contextvars`. При необработанном
+исключении клиент получает JSON `500` с тем же `X-Request-ID`; управляющие
+символы в пути санитизируются перед записью в лог.
 
 Celery-задача привязывает `task_id` и логирует старт, номер попытки, набор
 тикеров, исходный timestamp, `saved`/`failed` и `duration_ms`. При retry в логах
 видно, что повторяются только упавшие тикеры. Deribit-клиент логирует успешные
 попытки на `DEBUG` и повторы на `WARNING` с длительностью; репозиторий — сколько
-строк фактически вставлено. Метрик пока нет: для production следующий шаг —
-`/metrics`, алерт на возраст последнего тика и tracing.
+строк фактически вставлено, тоже на `DEBUG`. Метрик пока нет: для production
+следующий шаг — `/metrics`, алерт на возраст последнего тика и tracing.
 
 ### 9. Контейнеризация
 
@@ -474,7 +479,7 @@ worker/beat через `supervisorctl`; если фоновые процессы
 
 ### 10. Тесты
 
-80 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
+84 unit-теста используют стабы и in-memory-репозиторий, поэтому быстрые и не
 зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
 Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.

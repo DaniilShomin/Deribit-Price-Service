@@ -1,10 +1,12 @@
 """Celery configuration and task behaviour tests."""
 
+import weakref
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from celery.signals import setup_logging
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.application.dto import CollectionResult
@@ -12,7 +14,7 @@ from app.application.errors import PriceCollectionError
 from app.core.config import Settings
 from app.domain.tickers import Ticker
 from app.infrastructure.celery import tasks
-from app.infrastructure.celery.app import create_celery_app
+from app.infrastructure.celery.app import _configure_celery_logging, create_celery_app
 from app.infrastructure.celery.task_names import TaskName
 from app.infrastructure.celery.tasks import (
     _retry_countdown,
@@ -89,6 +91,13 @@ def test_collection_task_is_registered() -> None:
     from app.infrastructure.celery.app import celery_app
 
     assert TaskName.COLLECT_INDEX_PRICES.value in celery_app.tasks
+
+
+def test_celery_logging_signal_is_connected() -> None:
+    assert any(
+        isinstance(receiver, weakref.ReferenceType) and receiver() is _configure_celery_logging
+        for _, receiver in setup_logging.receivers
+    )
 
 
 def test_retry_backoff_is_exponential_and_capped() -> None:

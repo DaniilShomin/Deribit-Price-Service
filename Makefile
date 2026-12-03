@@ -4,7 +4,7 @@ install:
 	uv sync
 
 run:
-	uv run uvicorn app.main:create_app --factory --reload
+	uv run uvicorn app.main:create_app --factory --reload --no-access-log
 
 worker:
 	uv run celery -A app.infrastructure.celery:celery_app worker --loglevel=INFO

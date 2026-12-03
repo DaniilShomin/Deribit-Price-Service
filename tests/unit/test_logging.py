@@ -4,12 +4,14 @@ import json
 import logging
 import sys
 
+from app.api.middleware import _safe_path
 from app.core.logging import (
     ConsoleFormatter,
     ContextFilter,
     JsonFormatter,
     bind_request_id,
     bind_task_id,
+    configure_logging,
 )
 
 
@@ -78,3 +80,41 @@ def test_console_formatter_appends_context() -> None:
     assert "done" in rendered
     assert "request_id=req-1" in rendered
     assert "status=200" in rendered
+
+
+def test_configure_logging_replaces_only_its_own_handler() -> None:
+    root = logging.getLogger()
+    original_handlers = list(root.handlers)
+    original_level = root.level
+    external = logging.NullHandler()
+    root.addHandler(external)
+
+    try:
+        configure_logging("DEBUG", "json")
+        app_handlers = [
+            handler
+            for handler in root.handlers
+            if getattr(handler, "_deribit_price_service_handler", False)
+        ]
+        assert len(app_handlers) == 1
+        assert isinstance(app_handlers[0].formatter, JsonFormatter)
+        assert root.level == logging.DEBUG
+
+        configure_logging("WARNING", "console")
+        app_handlers = [
+            handler
+            for handler in root.handlers
+            if getattr(handler, "_deribit_price_service_handler", False)
+        ]
+        assert len(app_handlers) == 1
+        assert isinstance(app_handlers[0].formatter, ConsoleFormatter)
+        assert external in root.handlers
+        assert root.level == logging.WARNING
+    finally:
+        root.handlers[:] = original_handlers
+        root.setLevel(original_level)
+
+
+def test_safe_path_removes_control_characters_and_caps_length() -> None:
+    assert _safe_path("/a\nb\tc") == "/a?b?c"
+    assert len(_safe_path("/" + "x" * 500)) == 200

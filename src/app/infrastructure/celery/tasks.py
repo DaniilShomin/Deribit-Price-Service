@@ -105,13 +105,13 @@ def collect_index_prices(
     task_id = str(self.request.id or "direct")
     attempt = self.request.retries + 1
     started = time.perf_counter()
-    ticker_names = ", ".join(ticker.value for ticker in selected)
+    ticker_values = [ticker.value for ticker in selected]
 
     with bind_task_id(task_id):
         logger.info(
             "Collection started",
             extra={
-                "tickers": ticker_names,
+                "tickers": ticker_values,
                 "timestamp": collected_at,
                 "attempt": attempt,
             },
@@ -128,12 +128,12 @@ def collect_index_prices(
             logger.warning(
                 "Collection failed; scheduling retry",
                 extra={
-                    "tickers": ticker_names,
+                    "tickers": ticker_values,
                     "timestamp": collected_at,
                     "attempt": attempt,
                     "duration_ms": _elapsed_ms(started),
                 },
-                exc_info=exc,
+                exc_info=isinstance(exc, SQLAlchemyError),
             )
             raise self.retry(
                 exc=exc,
@@ -148,7 +148,7 @@ def collect_index_prices(
                 extra={
                     "saved": result.saved,
                     "failed": failed,
-                    "tickers": ticker_names,
+                    "tickers": ticker_values,
                     "timestamp": collected_at,
                     "attempt": attempt,
                     "duration_ms": _elapsed_ms(started),
@@ -166,7 +166,7 @@ def collect_index_prices(
             "Collection finished",
             extra={
                 "saved": result.saved,
-                "tickers": ticker_names,
+                "tickers": ticker_values,
                 "timestamp": collected_at,
                 "attempt": attempt,
                 "duration_ms": _elapsed_ms(started),

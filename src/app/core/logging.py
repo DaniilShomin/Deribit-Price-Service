@@ -12,6 +12,8 @@ from typing import Any, Literal
 _REQUEST_ID: ContextVar[str | None] = ContextVar("request_id", default=None)
 _TASK_ID: ContextVar[str | None] = ContextVar("task_id", default=None)
 
+_APP_HANDLER_ATTR = "_deribit_price_service_handler"
+
 # Stable fields emitted by application log calls. Keeping an allowlist avoids
 # leaking arbitrary objects from third-party libraries into structured logs.
 _EXTRA_FIELDS = (
@@ -86,14 +88,22 @@ def configure_logging(
     level: str,
     log_format: Literal["console", "json"] = "console",
 ) -> None:
-    """Configure one stdout handler for the whole process."""
+    """Configure one stdout handler for the whole process.
+
+    Only the handler installed by this function is replaced; handlers owned by
+    the host application (pytest, uvicorn, an APM agent) are preserved.
+    """
     formatter: logging.Formatter = JsonFormatter() if log_format == "json" else ConsoleFormatter()
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(formatter)
     handler.addFilter(ContextFilter())
+    setattr(handler, _APP_HANDLER_ATTR, True)
 
     root = logging.getLogger()
-    root.handlers.clear()
+    for existing in list(root.handlers):
+        if getattr(existing, _APP_HANDLER_ATTR, False):
+            root.removeHandler(existing)
+            existing.close()
     root.addHandler(handler)
     root.setLevel(level)
 

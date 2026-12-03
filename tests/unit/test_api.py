@@ -34,6 +34,11 @@ class _SessionStub:
             raise self._error
 
 
+class _BoomRepository(InMemoryPriceRepository):
+    async def get_latest(self, ticker: Ticker) -> PriceTick | None:
+        raise RuntimeError("boom")
+
+
 @asynccontextmanager
 async def _client(
     repository: InMemoryPriceRepository,
@@ -269,6 +274,19 @@ async def test_unsafe_request_id_is_replaced(tmp_path: Path) -> None:
 
     assert response.headers["X-Request-ID"] != "bad id with spaces"
     assert len(response.headers["X-Request-ID"]) == 32
+
+
+async def test_unhandled_error_returns_request_id(tmp_path: Path) -> None:
+    async with _client(_BoomRepository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/latest",
+            params={"ticker": "btc_usd"},
+            headers={"X-Request-ID": "boom-1"},
+        )
+
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "boom-1"
+    assert response.json() == {"detail": "Internal server error"}
 
 
 async def test_health_returns_503_on_socket_error(tmp_path: Path) -> None:

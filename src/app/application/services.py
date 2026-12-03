@@ -59,7 +59,6 @@ class PriceCollectionService:
                     "Failed to fetch index price for %s: %s",
                     ticker.value,
                     result,
-                    exc_info=result,
                     extra={"ticker": ticker.value},
                 )
                 continue
