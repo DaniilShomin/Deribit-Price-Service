@@ -102,6 +102,8 @@ def test_celery_logging_signal_is_connected() -> None:
 
 def test_retry_backoff_is_exponential_and_capped() -> None:
     assert [_retry_countdown(attempt) for attempt in range(8)] == [1, 2, 4, 8, 16, 32, 60, 60]
+    assert _retry_countdown(0, 30) == 30
+    assert _retry_countdown(0, 120) == 60
 
 
 def test_selected_tickers_default_to_the_full_set() -> None:
@@ -182,3 +184,53 @@ def test_database_failure_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert captured["args"] == [["btc_usd", "eth_usd"], 1_700_000_123]
     assert isinstance(captured["exc"], SQLAlchemyError)
+
+
+def test_os_error_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        ConnectionRefusedError(111, "connection refused"),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert captured["countdown"] == 1
+    assert isinstance(captured["exc"], OSError)
+
+
+def test_total_failure_uses_retry_after_for_countdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        PriceCollectionError("rate limited", retry_after_seconds=30),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert captured["countdown"] == 30
+    assert captured["exc"].retry_after_seconds == 30
+
+
+def test_partial_failure_uses_retry_after_for_countdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_collection(
+        monkeypatch,
+        CollectionResult(
+            saved=1,
+            failed_tickers=(Ticker.ETH_USD,),
+            retry_after_seconds=30,
+        ),
+    )
+    captured = _capture_retry(monkeypatch)
+
+    with pytest.raises(RetryRequestedError):
+        collect_index_prices.run(timestamp=1_700_000_123)
+
+    assert captured["countdown"] == 30
+    assert captured["args"] == [["eth_usd"], 1_700_000_123]

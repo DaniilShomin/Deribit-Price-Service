@@ -34,7 +34,7 @@ known_first_party = ["app"]
 
 [tool.deptry.per_rule_ignores]
 # Runtime dependencies used through CLI entrypoints or SQLAlchemy's DSN.
-DEP002 = ["asyncpg", "supervisor", "uvicorn"]
+DEP002 = ["alembic", "asyncpg", "supervisor", "uvicorn"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/app"]

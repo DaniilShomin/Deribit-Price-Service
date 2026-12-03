@@ -9,6 +9,7 @@ from app.application.errors import PriceCollectionError
 from app.application.services import PriceCollectionService
 from app.domain.entities import PriceTick
 from app.domain.tickers import Ticker
+from app.infrastructure.deribit.client import DeribitRateLimitError
 from tests.support import FakeClock, InMemoryPriceRepository, StubIndexPriceProvider
 
 
@@ -61,6 +62,40 @@ async def test_collect_keeps_successful_price_when_other_request_fails() -> None
 
     assert result == CollectionResult(saved=1, failed_tickers=(Ticker.ETH_USD,))
     assert [tick.ticker for tick in repository.added] == [Ticker.BTC_USD]
+
+
+async def test_collect_propagates_retry_after_from_partial_failure() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: Decimal("54358.74"),
+            Ticker.ETH_USD: DeribitRateLimitError("limited", retry_after=30),
+        }
+    )
+
+    result = await _service(provider, repository, FakeClock()).collect()
+
+    assert result == CollectionResult(
+        saved=1,
+        failed_tickers=(Ticker.ETH_USD,),
+        retry_after_seconds=30.0,
+    )
+
+
+async def test_collect_uses_largest_retry_after_when_every_request_fails() -> None:
+    repository = InMemoryPriceRepository()
+    provider = StubIndexPriceProvider(
+        {
+            Ticker.BTC_USD: DeribitRateLimitError("limited", retry_after=10),
+            Ticker.ETH_USD: DeribitRateLimitError("limited", retry_after=30),
+        }
+    )
+
+    with pytest.raises(PriceCollectionError) as error:
+        await _service(provider, repository, FakeClock()).collect()
+
+    assert error.value.retry_after_seconds == 30.0
+    assert repository.added == []
 
 
 async def test_collect_raises_when_every_request_fails() -> None:

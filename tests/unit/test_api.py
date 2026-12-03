@@ -19,7 +19,9 @@ from tests.support import InMemoryPriceRepository
 
 def _settings(tmp_path: Path, **overrides: object) -> Settings:
     return Settings(
+        _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost:5432/test",
+        celery_data_dir=tmp_path / "celery",
         log_level="WARNING",
         environment="test",
         **overrides,
@@ -319,7 +321,7 @@ async def test_rate_limit_returns_429(tmp_path: Path) -> None:
     assert limited.json() == {"detail": "Too many requests"}
 
 
-async def test_health_is_exempt_from_rate_limit(tmp_path: Path) -> None:
+async def test_health_is_rate_limited(tmp_path: Path) -> None:
     settings = _settings(
         tmp_path,
         api_rate_limit_requests=1,
@@ -331,9 +333,24 @@ async def test_health_is_exempt_from_rate_limit(tmp_path: Path) -> None:
         session=_SessionStub(),
         settings=settings,
     ) as client:
-        assert (await client.get("/health")).status_code == 200
-        assert (await client.get("/health")).status_code == 200
+        first = await client.get("/health")
+        limited = await client.get("/health")
+
+    assert first.status_code == 200
+    assert limited.status_code == 429
+    assert limited.headers["X-RateLimit-Limit"] == "1"
+
+
+async def test_documentation_paths_are_exempt_from_rate_limit(tmp_path: Path) -> None:
+    settings = _settings(
+        tmp_path,
+        api_rate_limit_requests=1,
+        api_rate_limit_window_seconds=60,
+    )
+    async with _client(_repository(), tmp_path, settings=settings) as client:
         assert (await client.get("/api/v1/prices", params={"ticker": "btc_usd"})).status_code == 200
+        for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"):
+            assert (await client.get(path)).status_code == 200
         limited = await client.get("/api/v1/prices", params={"ticker": "btc_usd"})
 
     assert limited.status_code == 429

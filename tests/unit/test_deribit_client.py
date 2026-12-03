@@ -1,8 +1,10 @@
 """Tests for the aiohttp Deribit client."""
 
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from email.utils import formatdate
 
 import aiohttp
 import pytest
@@ -48,6 +50,51 @@ async def test_get_index_price_returns_decimal() -> None:
     assert price == Decimal("54358.74")
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_attempts": 0},
+        {"retry_backoff_seconds": -1},
+        {"max_retry_after_seconds": 0},
+    ],
+)
+def test_constructor_rejects_invalid_configuration(kwargs: dict[str, float]) -> None:
+    with pytest.raises(ValueError):
+        DeribitIndexPriceClient(
+            session=object(),  # type: ignore[arg-type]
+            base_url="http://localhost",
+            **kwargs,
+        )
+
+
+async def test_invalid_json_is_wrapped() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(text="{", content_type="application/json")
+
+    async with _deribit_server(handler) as server, aiohttp.ClientSession() as session:
+        client = DeribitIndexPriceClient(
+            session=session,
+            base_url=str(server.make_url("/api/v2")),
+            max_attempts=1,
+        )
+        with pytest.raises(DeribitClientError):
+            await client.get_index_price(Ticker.BTC_USD)
+
+
+async def test_non_mapping_payload_is_rejected() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.json_response([])
+
+    async with _deribit_server(handler) as server, aiohttp.ClientSession() as session:
+        client = DeribitIndexPriceClient(
+            session=session,
+            base_url=str(server.make_url("/api/v2")),
+            max_attempts=1,
+        )
+        with pytest.raises(DeribitClientError):
+            await client.get_index_price(Ticker.BTC_USD)
+
+
 async def test_get_index_price_retries_transient_failures() -> None:
     attempts = 0
 
@@ -71,7 +118,7 @@ async def test_get_index_price_retries_transient_failures() -> None:
     assert attempts == 3
 
 
-async def test_rate_limit_response_is_retried_and_exposes_retry_after() -> None:
+async def test_rate_limit_response_is_retried() -> None:
     attempts = 0
 
     async def handler(request: web.Request) -> web.Response:
@@ -111,6 +158,90 @@ async def test_rate_limit_error_preserves_retry_after() -> None:
     assert error.value.retry_after == 7.0
 
 
+async def test_server_error_preserves_retry_after() -> None:
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(status=503, headers={"Retry-After": "7"}, text="maintenance")
+
+    async with _deribit_server(handler) as server, aiohttp.ClientSession() as session:
+        client = DeribitIndexPriceClient(
+            session=session,
+            base_url=str(server.make_url("/api/v2")),
+            max_attempts=1,
+        )
+        with pytest.raises(DeribitClientError) as error:
+            await client.get_index_price(Ticker.BTC_USD)
+
+    assert error.value.retry_after == 7.0
+
+
+async def test_non_retryable_4xx_is_not_retried() -> None:
+    attempts = 0
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        return web.json_response({"error": "bad request"}, status=400)
+
+    async with _deribit_server(handler) as server, aiohttp.ClientSession() as session:
+        client = DeribitIndexPriceClient(
+            session=session,
+            base_url=str(server.make_url("/api/v2")),
+            max_attempts=3,
+            retry_backoff_seconds=0,
+        )
+        with pytest.raises(DeribitClientError):
+            await client.get_index_price(Ticker.BTC_USD)
+
+    assert attempts == 1
+
+
+async def test_retry_after_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    attempts = 0
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return web.Response(status=429, headers={"Retry-After": "100"}, text="slow down")
+        return web.json_response({"result": {"index_price": 1619.59}})
+
+    monkeypatch.setattr("app.infrastructure.deribit.client.asyncio.sleep", fake_sleep)
+    async with _deribit_server(handler) as server, aiohttp.ClientSession() as session:
+        client = DeribitIndexPriceClient(
+            session=session,
+            base_url=str(server.make_url("/api/v2")),
+            max_attempts=2,
+            retry_backoff_seconds=0,
+            max_retry_after_seconds=5,
+        )
+        price = await client.get_index_price(Ticker.ETH_USD)
+
+    assert price == Decimal("1619.59")
+    assert delays[0] == 5.0
+
+
+def test_parse_retry_after_accepts_http_date() -> None:
+    future = formatdate(time.time() + 30, usegmt=True)
+
+    value = _parse_retry_after(future)
+
+    assert value is not None
+    assert 20 <= value <= 30
+
+
+def test_parse_retry_after_accepts_naive_http_date_as_utc() -> None:
+    future = time.strftime("%a, %d %b %Y %H:%M:%S", time.gmtime(time.time() + 30))
+
+    value = _parse_retry_after(future)
+
+    assert value is not None
+    assert 20 <= value <= 30
+
+
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
@@ -120,6 +251,8 @@ async def test_rate_limit_error_preserves_retry_after() -> None:
         ("not-a-date", None),
         ("", None),
         (None, None),
+        ("nan", None),
+        ("inf", None),
     ],
 )
 def test_parse_retry_after(header: str | None, expected: float | None) -> None:

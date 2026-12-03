@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Sequence
 
@@ -76,9 +77,16 @@ def _selected_tickers(values: list[str] | None) -> tuple[Ticker, ...]:
     return tuple(Ticker(value) for value in values)
 
 
-def _retry_countdown(retries: int) -> int:
-    """Exponential backoff between attempts, capped at one minute."""
-    return min(2**retries, MAX_RETRY_COUNTDOWN_SECONDS)
+def _retry_countdown(retries: int, retry_after_seconds: float | None = None) -> int:
+    """Exponential backoff between attempts, capped at one minute.
+
+    A provider's Retry-After hint raises the delay, but the cap keeps one
+    rate-limited request from blocking the worker indefinitely.
+    """
+    delay = float(2**retries)
+    if retry_after_seconds is not None and math.isfinite(retry_after_seconds):
+        delay = max(delay, retry_after_seconds)
+    return min(math.ceil(delay), MAX_RETRY_COUNTDOWN_SECONDS)
 
 
 def _elapsed_ms(started: float) -> float:
@@ -125,25 +133,33 @@ def collect_index_prices(
                     clock=FixedClock(collected_at),
                 )
             )
-        except (PriceCollectionError, SQLAlchemyError) as exc:
+        except (PriceCollectionError, SQLAlchemyError, OSError) as exc:
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            countdown = _retry_countdown(self.request.retries, retry_after)
             logger.warning(
-                "Collection failed; scheduling retry",
+                "Collection failed; scheduling retry: %s",
+                exc,
                 extra={
                     "tickers": ticker_values,
                     "timestamp": collected_at,
                     "attempt": attempt,
                     "duration_ms": _elapsed_ms(started),
+                    "retry_after": retry_after,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
                 },
                 exc_info=isinstance(exc, SQLAlchemyError),
             )
             raise self.retry(
                 exc=exc,
                 args=[[ticker.value for ticker in selected], collected_at],
-                countdown=_retry_countdown(self.request.retries),
+                countdown=countdown,
             ) from exc
 
         if result.failed_tickers:
             failed = [ticker.value for ticker in result.failed_tickers]
+            retry_after = result.retry_after_seconds
+            countdown = _retry_countdown(self.request.retries, retry_after)
             logger.warning(
                 "Collection partially failed; retrying failed tickers",
                 extra={
@@ -153,14 +169,16 @@ def collect_index_prices(
                     "timestamp": collected_at,
                     "attempt": attempt,
                     "duration_ms": _elapsed_ms(started),
+                    "retry_after": retry_after,
                 },
             )
             raise self.retry(
                 exc=PriceCollectionError(
-                    f"Partial index price collection failure: {', '.join(failed)}"
+                    f"Partial index price collection failure: {', '.join(failed)}",
+                    retry_after_seconds=retry_after,
                 ),
                 args=[failed, collected_at],
-                countdown=_retry_countdown(self.request.retries),
+                countdown=countdown,
             )
 
         logger.info(

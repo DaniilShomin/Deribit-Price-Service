@@ -18,15 +18,14 @@ logger = logging.getLogger(__name__)
 REQUEST_ID_HEADER = "X-Request-ID"
 _RATE_LIMIT_EXEMPT_PATHS = frozenset(
     {
-        "/health",
         "/docs",
+        "/docs/oauth2-redirect",
         "/redoc",
         "/openapi.json",
     }
 )
 # Client-supplied identifiers are echoed only when they are safe to log.
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PATH_LENGTH = 200
 
 
@@ -37,8 +36,14 @@ def _resolve_request_id(value: str | None) -> str:
 
 
 def _safe_path(path: str) -> str:
-    """Strip control characters before writing a user-controlled path to logs."""
-    return _CONTROL_CHARS.sub("?", path)[:_MAX_PATH_LENGTH]
+    """Strip non-printable Unicode before writing a user-controlled path to logs."""
+    sanitized = "".join(char if char.isprintable() else "?" for char in path)
+    return sanitized[:_MAX_PATH_LENGTH]
+
+
+def _is_rate_limit_exempt(path: str) -> bool:
+    normalized = path.rstrip("/") or "/"
+    return normalized in _RATE_LIMIT_EXEMPT_PATHS
 
 
 def _rate_limit_headers(decision: RateLimitDecision) -> dict[str, str]:
@@ -55,6 +60,7 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
         TokenBucketRateLimiter(
             requests_per_window=settings.api_rate_limit_requests,
             window_seconds=settings.api_rate_limit_window_seconds,
+            max_keys=settings.api_rate_limit_max_keys,
         )
         if settings.api_rate_limit_enabled
         else None
@@ -77,7 +83,7 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
             )
 
             decision: RateLimitDecision | None = None
-            if limiter is not None and path not in _RATE_LIMIT_EXEMPT_PATHS:
+            if limiter is not None and not _is_rate_limit_exempt(path):
                 decision = limiter.check(client_key)
                 if not decision.allowed:
                     duration_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -133,7 +139,9 @@ def add_request_logging(application: FastAPI, settings: Settings) -> None:
                 for header, value in rate_headers.items():
                     response.headers[header] = value
 
-            logger.info(
+            log_level = logging.DEBUG if path == "/health" else logging.INFO
+            logger.log(
+                log_level,
                 "HTTP request completed",
                 extra={
                     "method": request.method,

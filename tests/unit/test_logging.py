@@ -117,4 +117,7 @@ def test_configure_logging_replaces_only_its_own_handler() -> None:
 
 def test_safe_path_removes_control_characters_and_caps_length() -> None:
     assert _safe_path("/a\nb\tc") == "/a?b?c"
+    assert _safe_path("/a\u0085b") == "/a?b"
+    assert _safe_path("/a\u2028b") == "/a?b"
+    assert _safe_path("/a\u2029b") == "/a?b"
     assert len(_safe_path("/" + "x" * 500)) == 200

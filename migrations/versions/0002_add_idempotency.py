@@ -34,6 +34,9 @@ def upgrade() -> None:
     )
     # The unique constraint provides an equivalent index for lookups by ticker.
     op.drop_index("ix_price_ticks_ticker_timestamp", table_name="price_ticks")
+    # Older schemas had no lower bound. Such rows cannot satisfy the domain
+    # invariant, so remove them before validating the new constraint.
+    op.execute("DELETE FROM price_ticks WHERE timestamp < 0")
     op.create_check_constraint(
         "ck_price_ticks_timestamp_non_negative",
         "price_ticks",

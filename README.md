@@ -16,6 +16,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 - Пагинация, валидация тикера, временного диапазона и границ int64.
 - Healthcheck API, PostgreSQL и статусов Celery worker/beat.
 - Структурированные логи с `request_id`/`task_id`, длительностями и причинами retry.
+- Token-bucket rate limiting API и корректная обработка `Retry-After` от Deribit.
 - Миграции Alembic, автоматическое применение при старте контейнера.
 - Unit-тесты без внешних зависимостей (БД и Deribit не нужны).
 - Docker Compose из **двух контейнеров**: приложение и PostgreSQL.
@@ -153,9 +154,9 @@ docker compose logs -f app
 
 ### Если порт занят
 
-По умолчанию наружу публикуются `8000` (API) и `5432` (PostgreSQL). Если они
-уже заняты, измените `APP_PORT` и `POSTGRES_PORT` в `.env`. При локальном запуске
-не забудьте указать новый порт в `APP_DATABASE_URL`.
+По умолчанию `8000` (API) и `5432` (PostgreSQL) публикуются только на
+`127.0.0.1`. Если они уже заняты, измените `APP_PORT` и `POSTGRES_PORT` в `.env`.
+При локальном запуске не забудьте указать новый порт в `APP_DATABASE_URL`.
 
 ### Если `latest` возвращает 404 сразу после старта
 
@@ -235,6 +236,7 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `APP_DATABASE_URL` | `postgresql+asyncpg://price_service:price_service@localhost:5432/price_service` | DSN PostgreSQL (только asyncpg) |
+| `APP_DATABASE_ECHO` | `false` | Логировать SQL-запросы SQLAlchemy |
 | `APP_DATABASE_POOL_SIZE` | `5` | Размер пула SQLAlchemy |
 | `APP_DATABASE_MAX_OVERFLOW` | `5` | Дополнительные соединения пула |
 | `APP_DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Таймаут подключения к PostgreSQL |
@@ -247,6 +249,8 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_API_RATE_LIMIT_ENABLED` | `true` | Включить rate limiting HTTP API |
 | `APP_API_RATE_LIMIT_REQUESTS` | `60` | Запросов на окно на один IP |
 | `APP_API_RATE_LIMIT_WINDOW_SECONDS` | `60` | Длина окна rate limiting |
+| `APP_API_RATE_LIMIT_MAX_KEYS` | `10000` | Максимум ключей (IP) в памяти |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Доверенные IP reverse proxy для `X-Forwarded-For` |
 | `APP_COLLECT_INTERVAL_SECONDS` | `60` | Интервал Celery beat |
 | `APP_CELERY_BROKER_URL` | `filesystem://` | Брокер Celery |
 | `APP_CELERY_DATA_DIR` | `.celery` | Каталог filesystem-брокера |
@@ -260,15 +264,20 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 
 Это учебный сервис, а не production-инсталляция:
 
-- PostgreSQL публикуется только на `127.0.0.1` (`POSTGRES_PORT`), но пароли в
-  `.env.example` и fallback-значения Compose предназначены только для локального
-  запуска. Для любого общего стенда задайте стойкий `POSTGRES_PASSWORD`.
+- API и PostgreSQL публикуются только на `127.0.0.1` (`APP_PORT`,
+  `POSTGRES_PORT`), но пароли в `.env.example` и fallback-значения Compose
+  предназначены только для локального запуска. Для любого общего стенда задайте
+  стойкий `POSTGRES_PASSWORD` и уберите публикацию портов.
 - В DSN пароль подставляется без URL-кодирования; используйте URL-безопасный
   пароль или задайте `APP_DATABASE_URL` целиком.
 - У API нет аутентификации и авторизации. Rate limiting реализован в памяти
   процесса и не заменяет защиту на reverse proxy; при нескольких uvicorn
-  workers/репликах лимит будет отдельным для каждого процесса. Не публикуйте
-  сервис в интернет без reverse proxy и защиты.
+  workers/репликах лимит будет отдельным для каждого процесса. `/health`
+  лимитируется как обычный endpoint, а `/docs`, `/redoc`, `/openapi.json` и
+  `/docs/oauth2-redirect` — нет. За прокси задайте `FORWARDED_ALLOW_IPS` с IP
+  доверенного прокси: иначе все клиенты будут делить один бакет, а `*` позволит
+  подделывать `X-Forwarded-For`. Не публикуйте сервис в интернет без reverse
+  proxy и защиты.
 - Filesystem-брокер Celery не подходит для нескольких хостов и не переживает
   удаление контейнера; это осознанный компромисс ради двух контейнеров.
 - Healthcheck проверяет API, БД и статусы worker/beat, но не проверяет свежесть
@@ -333,11 +342,11 @@ Unit-тесты не требуют PostgreSQL и сети:
 
 - сервис сбора: успешный сбор, частичный сбой, полный сбой, инварианты;
 - сервис чтения: фильтры, пагинация, границы периода;
-- aiohttp-клиент: успешный ответ, retry, невалидные ответы (поднимается
-  локальный aiohttp TestServer);
-- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422, 500 + `X-Request-ID`;
-- Celery: расписание, регистрация задачи, retry только упавших тикеров;
-- логирование: JSON/console formatters, contextvars, санитизация пути.
+- aiohttp-клиент: успешный ответ, retry, 429/503 `Retry-After`, cap, невалидные ответы (поднимается локальный aiohttp TestServer);
+- FastAPI: обязательность `ticker`, формат ответов, пагинация, 404, 422, 500 + `X-Request-ID`, 429 и rate-limit headers;
+- Celery: расписание, регистрация задачи, retry только упавших тикеров, `retry_after`, OSError/БД;
+- rate limiting: burst, refill, независимые ключи, переполнение таблицы и reclaim;
+- логирование: JSON/console formatters, contextvars, санитизация Unicode-пути.
 
 ## Design decisions
 
@@ -374,9 +383,14 @@ Unit-тесты не требуют PostgreSQL и сети:
 неположительные значения; timestamp проверяется на целочисленность и диапазон
 signed 64-bit.
 
-При `429` клиент читает `Retry-After` (секунды или HTTP-date) и ждёт
-`max(backoff, retry_after)`, но не дольше `APP_DERIBIT_MAX_RETRY_AFTER_SECONDS`.
-Это не даёт одному ограниченному запросу заблокировать worker на часы.
+При `429` и `5xx` (включая `503`) клиент читает `Retry-After` (секунды или
+HTTP-date) и ждёт `max(backoff, retry_after)`, но не дольше
+`APP_DERIBIT_MAX_RETRY_AFTER_SECONDS`. Это не даёт одному ограниченному запросу
+заблокировать worker на часы. Прочие `4xx` не повторяются: клиент сразу
+возвращает `DeribitClientError` с `retryable=False`. Максимальный `retry_after`
+передаётся через `CollectionResult`/`PriceCollectionError` в Celery, и
+`countdown` задачи берётся как `max(backoff, retry_after)` с тем же минутным
+cap.
 
 ### 4. Частичный сбой сбора
 
@@ -425,9 +439,14 @@ CHECK-констрейнты запрещают неположительную �
 - Порядок — всегда от новых к старым.
 - API ограничен token bucket по IP клиента: по умолчанию 60 запросов на 60 секунд.
   Ответы содержат `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
-  `X-RateLimit-Reset`; при превышении — `429` и `Retry-After`. `/health`, `/docs`,
-  `/redoc` и `/openapi.json` исключены из лимита. Лимитер работает в памяти
-  процесса: для нескольких uvicorn workers/реплик нужен Redis или reverse proxy.
+  `X-RateLimit-Reset`; при превышении — `429` и `Retry-After`. `X-RateLimit-Reset`
+  означает время до полного восстановления бакета, а `Retry-After` — время до
+  следующего токена. `/docs`, `/docs/oauth2-redirect`, `/redoc` и `/openapi.json`
+  исключены из лимита; `/health` лимитируется, но пишет access-лог на `DEBUG`.
+  Таблица ключей ограничена `APP_API_RATE_LIMIT_MAX_KEYS`; при переполнении
+  сначала удаляются истёкшие бакеты, а если все активны — новые ключи получают
+  `429`, а не вытесняют чужой бакет. Лимитер работает в памяти процесса: для
+  нескольких uvicorn workers/реплик нужен Redis или reverse proxy.
 
 ### 7. Celery и два контейнера
 
@@ -448,10 +467,13 @@ beat в отдельные сервисы, добавить Redis-сервис �
 При остановке контейнера Supervisor останавливает процессы в порядке
 beat → worker → api (через `priority`), а не все одновременно. Это даёт beat
 перестать ставить новые задачи и worker — корректно завершить текущую.
-`stop_grace_period: 75s` в Compose покрывает худший случай последовательной
-остановки (40 + 15 + 15 секунд) с запасом. Дополнительно включены
-`task_acks_late`, `worker_prefetch_multiplier=1` и ограничение числа задач на
-дочерний процесс.
+`worker stopwaitsecs=100` покрывает худший путь задачи при дефолтах
+(3 × 10s timeout + 2 × 30s `Retry-After` = 90s); `stop_grace_period: 150s`
+в Compose покрывает последовательную остановку (15 + 100 + 15 секунд) с запасом.
+Если увеличиваете `APP_DERIBIT_TIMEOUT_SECONDS` или
+`APP_DERIBIT_MAX_RETRY_AFTER_SECONDS`, увеличьте и эти лимиты. Дополнительно
+включены `task_acks_late`, `worker_prefetch_multiplier=1` и ограничение числа
+задач на дочерний процесс.
 
 Важное ограничение filesystem-брокера: Kombu удаляет файл сообщения до
 выполнения задачи, поэтому `task_acks_late` восстанавливает незавершённые задачи
@@ -474,15 +496,17 @@ supervisor и startup-логи uvicorn остаются в их собствен
 возвращается в ответе, отсутствующий или небезопасный заменяется UUID.
 Middleware логирует method, path, status и `duration_ms`; идентификатор
 автоматически попадает во все записи через `contextvars`. При необработанном
-исключении клиент получает JSON `500` с тем же `X-Request-ID`; управляющие
-символы в пути санитизируются перед записью в лог.
+исключении клиент получает JSON `500` с тем же `X-Request-ID`; все
+непечатаемые Unicode-символы в пути заменяются перед записью в лог. Access-лог
+`/health` пишется на `DEBUG`, чтобы healthcheck не засорял INFO.
 
 Celery-задача привязывает `task_id` и логирует старт, номер попытки, набор
-тикеров, исходный timestamp, `saved`/`failed` и `duration_ms`. При retry в логах
-видно, что повторяются только упавшие тикеры. Deribit-клиент логирует успешные
-попытки на `DEBUG` и повторы на `WARNING` с длительностью; репозиторий — сколько
-строк фактически вставлено, тоже на `DEBUG`. Метрик пока нет: для production
-следующий шаг — `/metrics`, алерт на возраст последнего тика и tracing.
+тикеров, исходный timestamp, `saved`/`failed`, `retry_after`, `error`/`error_type`
+и `duration_ms`. При retry в логах видно, что повторяются только упавшие тикеры.
+Deribit-клиент логирует успешные попытки на `DEBUG` и повторы на `WARNING` с
+длительностью; репозиторий — сколько строк фактически вставлено, тоже на
+`DEBUG`. Метрик пока нет: для production следующий шаг — `/metrics`, алерт на
+возраст последнего тика и tracing.
 
 ### 9. Контейнеризация
 
@@ -496,7 +520,7 @@ worker/beat через `supervisorctl`; если фоновые процессы
 
 ### 10. Тесты
 
-101 unit-тест использует стабы и in-memory-репозиторий, поэтому быстрые и не
+128 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
 зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
 Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.

@@ -20,3 +20,4 @@ class CollectionResult:
 
     saved: int
     failed_tickers: tuple[Ticker, ...]
+    retry_after_seconds: float | None = None

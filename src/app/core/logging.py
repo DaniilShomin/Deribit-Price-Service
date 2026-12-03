@@ -30,6 +30,8 @@ _EXTRA_FIELDS = (
     "saved",
     "inserted",
     "failed",
+    "error",
+    "error_type",
     "timestamp",
 )
 

@@ -56,6 +56,46 @@ def test_keys_have_independent_buckets() -> None:
     assert limiter.check("second").allowed is True
 
 
+def test_full_table_rejects_new_key_without_resetting_active_buckets() -> None:
+    now = [0.0]
+    limiter = TokenBucketRateLimiter(
+        requests_per_window=2,
+        window_seconds=60,
+        max_keys=2,
+        clock=lambda: now[0],
+    )
+    assert limiter.check("a").allowed is True
+    assert limiter.check("a").allowed is True
+    assert limiter.check("b").allowed is True
+    assert limiter.check("b").allowed is True
+
+    denied = limiter.check("c")
+
+    assert denied.allowed is False
+    assert denied.retry_after_seconds == 60
+    assert limiter.check("a").allowed is False
+
+
+def test_expired_buckets_are_reclaimed_for_new_keys() -> None:
+    now = [0.0]
+    limiter = TokenBucketRateLimiter(
+        requests_per_window=1,
+        window_seconds=60,
+        max_keys=1,
+        clock=lambda: now[0],
+    )
+    assert limiter.check("old").allowed is True
+    assert limiter.check("new").allowed is False
+
+    now[0] += 60
+    decision = limiter.check("new")
+
+    assert decision.allowed is True
+
+    now[0] += 60
+    assert limiter.check("old").allowed is True
+
+
 @pytest.mark.parametrize(
     ("requests_per_window", "window_seconds", "max_keys"),
     [(0, 60, 10), (1, 0, 10), (1, 60, 0)],

@@ -2,6 +2,7 @@
 
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -29,6 +30,10 @@ class TokenBucketRateLimiter:
     The limiter lives in one process, so its state is not shared between
     uvicorn workers or application replicas. For a single-process deployment
     this is enough and avoids a Redis dependency.
+
+    The key table is an LRU ordered by last use. When it is full, expired
+    buckets are reclaimed first; if every bucket is still active, new keys are
+    rejected instead of evicting an active client and resetting its quota.
     """
 
     def __init__(
@@ -51,14 +56,16 @@ class TokenBucketRateLimiter:
         self._window_seconds = window_seconds
         self._max_keys = max_keys
         self._clock = clock
-        self._buckets: dict[str, _Bucket] = {}
+        self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
 
     def check(self, key: str) -> RateLimitDecision:
         """Consume one token for ``key`` and return the decision."""
         now = self._clock()
         bucket = self._buckets.get(key)
         if bucket is None:
-            self._make_room(now)
+            self._evict_expired(now)
+            if len(self._buckets) >= self._max_keys:
+                return self._table_full_decision(now)
             bucket = _Bucket(tokens=self._capacity, updated_at=now)
             self._buckets[key] = bucket
         else:
@@ -68,6 +75,7 @@ class TokenBucketRateLimiter:
                 bucket.tokens + elapsed * self._refill_per_second,
             )
             bucket.updated_at = now
+            self._buckets.move_to_end(key)
 
         allowed = bucket.tokens >= 1.0
         if allowed:
@@ -89,22 +97,27 @@ class TokenBucketRateLimiter:
             retry_after_seconds=retry_after,
         )
 
-    def _make_room(self, now: float) -> None:
-        """Drop idle buckets when the key table reaches its limit."""
-        if len(self._buckets) < self._max_keys:
-            return
-
-        stale = [
-            key
-            for key, bucket in self._buckets.items()
-            if now - bucket.updated_at >= self._window_seconds
-        ]
-        for key in stale:
+    def _evict_expired(self, now: float) -> None:
+        """Drop idle buckets from the front of the LRU in O(1) per bucket."""
+        while self._buckets:
+            key, bucket = next(iter(self._buckets.items()))
+            if now - bucket.updated_at < self._window_seconds:
+                break
             del self._buckets[key]
 
-        if len(self._buckets) >= self._max_keys:
-            oldest = min(
-                self._buckets,
-                key=lambda candidate: self._buckets[candidate].updated_at,
+    def _table_full_decision(self, now: float) -> RateLimitDecision:
+        """Reject a new key without evicting an active client's bucket."""
+        retry_after = 1
+        if self._buckets:
+            _, oldest = next(iter(self._buckets.items()))
+            retry_after = max(
+                1,
+                math.ceil(oldest.updated_at + self._window_seconds - now),
             )
-            del self._buckets[oldest]
+        return RateLimitDecision(
+            allowed=False,
+            limit=int(self._capacity),
+            remaining=0,
+            reset_after_seconds=retry_after,
+            retry_after_seconds=retry_after,
+        )

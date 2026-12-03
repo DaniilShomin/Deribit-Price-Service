@@ -1,5 +1,6 @@
 """Application configuration loaded from environment variables."""
 
+import math
 from pathlib import Path
 from typing import Literal
 
@@ -30,7 +31,8 @@ class Settings(BaseSettings):
 
     api_rate_limit_enabled: bool = True
     api_rate_limit_requests: int = Field(default=60, ge=1)
-    api_rate_limit_window_seconds: float = Field(default=60.0, gt=0)
+    api_rate_limit_window_seconds: float = Field(default=60.0, gt=0, le=86_400)
+    api_rate_limit_max_keys: int = Field(default=10_000, ge=1, le=1_000_000)
 
     database_url: str = (
         "postgresql+asyncpg://price_service:price_service@localhost:5432/price_service"
@@ -71,4 +73,24 @@ class Settings(BaseSettings):
     def validate_celery_broker_url(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("celery_broker_url must not be empty")
+        return value
+
+    @field_validator(
+        "api_rate_limit_window_seconds",
+        "database_connect_timeout_seconds",
+        "database_command_timeout_seconds",
+        "deribit_timeout_seconds",
+        "deribit_max_retry_after_seconds",
+    )
+    @classmethod
+    def validate_finite_positive(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("value must be a finite positive number")
+        return value
+
+    @field_validator("deribit_retry_backoff_seconds")
+    @classmethod
+    def validate_finite_non_negative(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("value must be a finite non-negative number")
         return value
