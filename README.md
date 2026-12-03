@@ -31,7 +31,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 | Цена с фильтром по дате | `GET /api/v1/prices/by-date?ticker=btc_usd&from=...&to=...` |
 | PostgreSQL | `docker-compose.yml`, SQLAlchemy async + asyncpg, Alembic |
 | Celery | `src/app/infrastructure/celery/` |
-| GitLab | локальный git-репозиторий готов; remote добавляется при публикации (см. ниже) |
+| Публикация | GitHub: https://github.com/DaniilShomin/Deribit-test-assignment |
 | README + Design decisions | этот файл |
 | Unit-тесты (опционально) | `tests/unit/` |
 | Два контейнера (опционально) | `docker-compose.yml` (`app`, `db`) |
@@ -457,19 +457,21 @@ e2e-запуском Docker Compose.
 - Circuit breaker, учёт `Retry-After` и single-flight защита для Deribit.
 - Ограничение доступа к API, rate limiting, кэширование `latest`.
 
-## Публикация в GitLab
+## Публикация репозитория
 
-Репозиторий уже инициализирован локально (ветка `main`) и содержит коммит.
-Осталось создать проект в GitLab и добавить remote:
+Код опубликован в GitHub:
+
+- репозиторий: <https://github.com/DaniilShomin/Deribit-test-assignment>
+- ветка: `main`
+- remote: `git@github.com:DaniilShomin/Deribit-test-assignment.git`
+
+В задании указан GitLab, но владелец проекта предоставил GitHub-remote;
+использован он. Для зеркала в GitLab достаточно добавить второй remote:
 
 ```bash
-git remote add origin git@gitlab.com:<namespace>/deribit-price-service.git
-git push -u origin main
+git remote add gitlab git@gitlab.com:<namespace>/deribit-price-service.git
+git push -u gitlab main
 ```
-
-Если проект создан по HTTPS, используйте HTTPS-URL вместо SSH. В текущем
-рабочем окружении remote и GitLab-credentials отсутствуют, поэтому push не
-выполнялся автоматически.
 
 ## Лицензия
 
