@@ -50,7 +50,9 @@ class PriceCollectionService:
         failed_tickers: list[Ticker] = []
         for ticker, result in zip(self._tickers, results, strict=True):
             if isinstance(result, BaseException):
-                if isinstance(result, asyncio.CancelledError):
+                if isinstance(result, asyncio.CancelledError) or not isinstance(result, Exception):
+                    # Never turn process-level signals (KeyboardInterrupt,
+                    # SystemExit) into an ordinary provider failure.
                     raise result
                 failed_tickers.append(ticker)
                 logger.warning(

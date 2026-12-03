@@ -22,7 +22,9 @@ async def health(
 ) -> HealthResponse:
     try:
         await session.execute(text("SELECT 1"))
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, OSError) as exc:
+        # DNS/socket failures can escape SQLAlchemy unwrapped (for example
+        # socket.gaierror). The endpoint must still report 503, not 500.
         logger.warning("Database health check failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

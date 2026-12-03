@@ -32,7 +32,10 @@ async def collect_prices_once(settings: Settings) -> CollectionResult:
     try:
         session_factory = create_session_factory(engine)
         timeout = aiohttp.ClientTimeout(total=settings.deribit_timeout_seconds)
-        async with aiohttp.ClientSession(timeout=timeout) as http_session:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            headers={"User-Agent": f"deribit-price-service/{settings.app_version}"},
+        ) as http_session:
             provider = DeribitIndexPriceClient(
                 session=http_session,
                 base_url=settings.deribit_base_url,
@@ -53,9 +56,27 @@ async def collect_prices_once(settings: Settings) -> CollectionResult:
         await engine.dispose()
 
 
+def _ensure_complete(result: CollectionResult) -> None:
+    """Raise when at least one ticker was not collected.
+
+    The caller (Celery) retries the task. The retry is safe because duplicate
+    ``(ticker, timestamp)`` rows are ignored by the repository.
+    """
+    if not result.failed_tickers:
+        logger.info("Saved %d index price(s)", result.saved)
+        return
+
+    failed = ", ".join(ticker.value for ticker in result.failed_tickers)
+    logger.warning(
+        "Saved %d price(s); failed tickers: %s",
+        result.saved,
+        failed,
+    )
+    raise PriceCollectionError(f"Partial index price collection failure: {failed}")
+
+
 @celery_app.task(
     name=TaskName.COLLECT_INDEX_PRICES.value,
-    ignore_result=True,
     autoretry_for=(PriceCollectionError, SQLAlchemyError),
     retry_backoff=True,
     retry_backoff_max=60,
@@ -65,11 +86,4 @@ async def collect_prices_once(settings: Settings) -> CollectionResult:
 def collect_index_prices() -> None:
     """Fetch and persist both index prices."""
     result = asyncio.run(collect_prices_once(Settings()))
-    if result.failed_tickers:
-        logger.warning(
-            "Saved %d price(s); failed tickers: %s",
-            result.saved,
-            ", ".join(ticker.value for ticker in result.failed_tickers),
-        )
-    else:
-        logger.info("Saved %d index price(s)", result.saved)
+    _ensure_complete(result)

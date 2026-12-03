@@ -3,7 +3,7 @@
 from decimal import Decimal
 from enum import Enum as PythonEnum
 
-from sqlalchemy import BigInteger, CheckConstraint, Enum, Index, Numeric
+from sqlalchemy import BigInteger, CheckConstraint, Enum, Numeric, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.domain.tickers import Ticker
@@ -20,7 +20,15 @@ class PriceTickModel(Base):
     __tablename__ = "price_ticks"
     __table_args__ = (
         CheckConstraint("price > 0", name="ck_price_ticks_price_positive"),
-        Index("ix_price_ticks_ticker_timestamp", "ticker", "timestamp"),
+        CheckConstraint(
+            "timestamp >= 0",
+            name="ck_price_ticks_timestamp_non_negative",
+        ),
+        UniqueConstraint(
+            "ticker",
+            "timestamp",
+            name="uq_price_ticks_ticker_timestamp",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

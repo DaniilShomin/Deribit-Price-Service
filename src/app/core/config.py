@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     database_echo: bool = False
     database_pool_size: int = Field(default=5, ge=1)
     database_max_overflow: int = Field(default=5, ge=0)
+    database_connect_timeout_seconds: float = Field(default=5.0, gt=0)
+    database_command_timeout_seconds: float = Field(default=5.0, gt=0)
 
     deribit_base_url: str = "https://www.deribit.com/api/v2"
     deribit_timeout_seconds: float = Field(default=10.0, gt=0)

@@ -34,9 +34,9 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 COPY docker ./docker
 
-RUN mkdir -p /var/lib/celery \
+RUN mkdir -p /var/lib/celery/control \
     && chown -R app:app /app /var/lib/celery \
-    && chmod +x /app/docker/entrypoint.sh
+    && chmod +x /app/docker/entrypoint.sh /app/docker/healthcheck.sh
 
 USER app
 

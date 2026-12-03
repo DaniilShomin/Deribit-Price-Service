@@ -45,7 +45,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url="/redoc",
         openapi_url="/openapi.json",
     )
-    application.state.settings = resolved_settings
     application.include_router(api_router, prefix="/api/v1")
     application.include_router(health_router)
 

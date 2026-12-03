@@ -5,6 +5,9 @@ from decimal import Decimal
 
 from app.domain.tickers import Ticker
 
+# A signed 64-bit UNIX timestamp; also the range of PostgreSQL BIGINT.
+MAX_UNIX_TIMESTAMP = 9_223_372_036_854_775_807
+
 
 @dataclass(frozen=True, slots=True)
 class PriceTick:
@@ -20,7 +23,11 @@ class PriceTick:
     def __post_init__(self) -> None:
         if not isinstance(self.price, Decimal):
             raise TypeError("price must be a Decimal")
+        if not self.price.is_finite():
+            raise ValueError("price must be finite")
         if self.price <= Decimal("0"):
             raise ValueError("price must be positive")
-        if self.timestamp < 0:
-            raise ValueError("timestamp must not be negative")
+        if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, int):
+            raise TypeError("timestamp must be an integer")
+        if not 0 <= self.timestamp <= MAX_UNIX_TIMESTAMP:
+            raise ValueError(f"timestamp must be between 0 and {MAX_UNIX_TIMESTAMP}")

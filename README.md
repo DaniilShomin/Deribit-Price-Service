@@ -3,16 +3,18 @@
 Сервис на FastAPI, который каждую минуту получает с Deribit index-цены `btc_usd`
 и `eth_usd`, складывает их в PostgreSQL и отдаёт через HTTP API.
 
-Стек: **Python 3.12+, FastAPI, aiohttp, Celery, PostgreSQL, SQLAlchemy 2 (async),
-asyncpg, Alembic, Docker Compose**.
+Стек: **Python 3.13 (requires-python >=3.12), FastAPI, aiohttp, Celery,
+PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 
 ## Возможности
 
 - Периодический сбор цен через **Celery beat + worker** (по умолчанию раз в 60 секунд).
 - Асинхронный клиент Deribit на **aiohttp** с таймаутом, повторами и exponential backoff.
 - Хранение тикера, цены и UNIX timestamp в PostgreSQL.
+- Идемпотентная вставка по `(ticker, timestamp)` — повторные задачи не создают дубли.
 - Три обязательных GET-эндпоинта с обязательным query-параметром `ticker`.
-- Пагинация, валидация тикера и временного диапазона, понятные коды ошибок.
+- Пагинация, валидация тикера, временного диапазона и границ int64.
+- Healthcheck API, PostgreSQL и статусов Celery worker/beat.
 - Миграции Alembic, автоматическое применение при старте контейнера.
 - Unit-тесты без внешних зависимостей (БД и Deribit не нужны).
 - Docker Compose из **двух контейнеров**: приложение и PostgreSQL.
@@ -29,6 +31,7 @@ asyncpg, Alembic, Docker Compose**.
 | Цена с фильтром по дате | `GET /api/v1/prices/by-date?ticker=btc_usd&from=...&to=...` |
 | PostgreSQL | `docker-compose.yml`, SQLAlchemy async + asyncpg, Alembic |
 | Celery | `src/app/infrastructure/celery/` |
+| GitLab | локальный git-репозиторий готов; remote добавляется при публикации (см. ниже) |
 | README + Design decisions | этот файл |
 | Unit-тесты (опционально) | `tests/unit/` |
 | Два контейнера (опционально) | `docker-compose.yml` (`app`, `db`) |
@@ -232,6 +235,8 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_DATABASE_URL` | `postgresql+asyncpg://price_service:price_service@localhost:5432/price_service` | DSN PostgreSQL (только asyncpg) |
 | `APP_DATABASE_POOL_SIZE` | `5` | Размер пула SQLAlchemy |
 | `APP_DATABASE_MAX_OVERFLOW` | `5` | Дополнительные соединения пула |
+| `APP_DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | Таймаут подключения к PostgreSQL |
+| `APP_DATABASE_COMMAND_TIMEOUT_SECONDS` | `5` | Таймаут SQL-команды |
 | `APP_DERIBIT_BASE_URL` | `https://www.deribit.com/api/v2` | База Deribit API |
 | `APP_DERIBIT_TIMEOUT_SECONDS` | `10` | Таймаут HTTP-запроса |
 | `APP_DERIBIT_MAX_ATTEMPTS` | `3` | Число попыток запроса |
@@ -239,10 +244,29 @@ GET /api/v1/prices/by-date?ticker=btc_usd&from=1796316000&to=1796316120
 | `APP_COLLECT_INTERVAL_SECONDS` | `60` | Интервал Celery beat |
 | `APP_CELERY_BROKER_URL` | `filesystem://` | Брокер Celery |
 | `APP_CELERY_DATA_DIR` | `.celery` | Каталог filesystem-брокера |
-| `APP_LOG_LEVEL` | `INFO` | Уровень логирования |
+| `APP_LOG_LEVEL` | `INFO` | Уровень логирования API; Celery CLI запускается с `INFO` |
 
 В Docker Compose `APP_DATABASE_URL` собирается из `POSTGRES_*` и указывает на
 хост `db`; переменные PostgreSQL задаются в `.env`.
+
+## Безопасность и ограничения
+
+Это учебный сервис, а не production-инсталляция:
+
+- PostgreSQL публикуется только на `127.0.0.1` (`POSTGRES_PORT`), но пароли в
+  `.env.example` и fallback-значения Compose предназначены только для локального
+  запуска. Для любого общего стенда задайте стойкий `POSTGRES_PASSWORD`.
+- В DSN пароль подставляется без URL-кодирования; используйте URL-безопасный
+  пароль или задайте `APP_DATABASE_URL` целиком.
+- У API нет аутентификации, авторизации и rate limiting — это не входило в
+  задание. Не публикуйте сервис в интернет без reverse proxy и защиты.
+- Filesystem-брокер Celery не подходит для нескольких хостов и не переживает
+  удаление контейнера; это осознанный компромисс ради двух контейнеров.
+- Healthcheck проверяет API, БД и статусы worker/beat, но не проверяет свежесть
+  последнего тика. Для production нужен алерт на возраст данных.
+- Нет retention-политики: таблица растёт примерно на 2 строки в минуту.
+- Интеграционные тесты с реальным PostgreSQL не автоматизированы; SQL-слой
+  проверяется e2e-запуском Compose.
 
 ## Локальная разработка
 
@@ -334,16 +358,19 @@ Unit-тесты не требуют PostgreSQL и сети:
 `DeribitClientError`; наружу не протекают «сырые» исключения aiohttp.
 
 Цена парсится в `Decimal` через `Decimal(str(raw))`, чтобы не потерять точность
-из-за двоичной плавающей точки. Домен дополнительно проверяет, что цена
-положительна.
+из-за двоичной плавающей точки. И клиент, и домен отвергают `NaN`, `Infinity` и
+неположительные значения; timestamp проверяется на целочисленность и диапазон
+signed 64-bit.
 
 ### 4. Частичный сбой сбора
 
 BTC и ETH запрашиваются независимо. Если один запрос упал, успешная цена
-сохраняется, а в лог пишется предупреждение; задача не перезаписывает данные
-повторно. Если упали оба запроса, сервис бросает `PriceCollectionError`, и
-Celery делает retry с backoff (до 3 раз). Это осознанный компромисс: минутный
-ряд не должен полностью теряться из-за временной ошибки по одной валюте.
+сохраняется, после чего задача всё равно завершается ошибкой и Celery делает
+retry с backoff (до 3 повторов, то есть максимум 4 попытки). Благодаря
+идемпотентной вставке повторный запуск не создаёт дубль по уже сохранённому
+тикеру и дозаписывает только недостающую цену. Если недоступен весь Deribit,
+задача ретраится аналогично; после исчерпания попыток следующий beat попробует
+снова через минуту.
 
 ### 5. PostgreSQL, схема и индексы
 
@@ -356,9 +383,12 @@ Celery делает retry с backoff (до 3 раз). Это осознанны�
 | `price` | `NUMERIC(20, 8)` | точное хранение цены |
 | `timestamp` | `BIGINT` | UNIX seconds, UTC |
 
-Составной индекс `(ticker, timestamp)` ускоряет и выдачу истории, и `latest`.
-Для `latest` дополнительно используется сортировка по `id`, чтобы результат
-был детерминированным при одинаковых timestamp.
+Уникальное ограничение `(ticker, timestamp)` одновременно служит индексом для
+истории и `latest` и защищает от дублей при at-least-once доставке задач.
+Вставка выполняется через `INSERT ... ON CONFLICT (ticker, timestamp) DO NOTHING`.
+Для `latest` дополнительно используется сортировка по `id`, чтобы результат был
+детерминированным при одинаковых timestamp. CHECK-констрейнты запрещают
+неположительную цену и отрицательный timestamp.
 
 Миграции применяются Alembic, а не `create_all`; это позволяет развивать схему
 контролируемо. На старте контейнера выполняется `alembic upgrade head`.
@@ -387,33 +417,44 @@ RabbitMQ и не добавлять третью инфраструктуру.
 Ограничения решения: брокер не подходит для нескольких хостов/воркеров, очередь
 не переживает удаление контейнера, а API, worker и beat делят один контейнер
 (хуже для независимого масштабирования). Для production нужно вынести worker и
-beat в отдельные сервисы, а брокером использовать Redis/RabbitMQ; архитектура
-это позволяет — достаточно изменить `APP_CELERY_BROKER_URL` и состав
-`docker-compose.yml`. Это осознанный trade-off ради требований тестового задания,
-а не «лучшая практика на все случаи».
+beat в отдельные сервисы, добавить Redis-сервис и Python-зависимость `redis`,
+после чего изменить `APP_CELERY_BROKER_URL` и состав `docker-compose.yml`.
+Архитектура это позволяет. Это осознанный trade-off ради требований тестового
+задания, а не «лучшая практика на все случаи».
+
+При остановке контейнера Supervisor останавливает процессы в порядке
+beat → worker → api (через `priority`), а не все одновременно. Это даёт beat
+перестать ставить новые задачи и worker — корректно завершить текущую.
+`stop_grace_period: 45s` в Compose даёт Supervisor время на graceful shutdown.
+Дополнительно включены `task_acks_late`, `worker_prefetch_multiplier=1` и
+ограничение числа задач на дочерний процесс.
 
 ### 8. Контейнеризация
 
 Dockerfile многоступенчатый: зависимости ставятся через `uv sync --frozen` в
-builder, в runtime копируется только venv и код. Контейнер запускается от
-непривилегированного пользователя `app`. Миграции выполняются в entrypoint до
-старта процессов. Supervisor перезапускает uvicorn, worker и beat при падении.
-Healthcheck API проверяет не только процесс, но и доступность БД.
+builder, в runtime копируется только venv с установленным wheel. Контейнер
+запускается от непривилегированного пользователя `app`. Миграции выполняются в
+entrypoint до старта процессов. Supervisor перезапускает uvicorn, worker и beat
+при падении. Healthcheck проверяет доступность БД через API и статусы
+worker/beat через `supervisorctl`; если фоновые процессы ушли в FATAL,
+контейнер не останется «здоровым».
 
 ### 9. Тесты
 
-Тесты слоя приложения используют стабы и in-memory-репозиторий, поэтому быстрые
-и не зависят от окружения. aiohttp-клиент проверяется против локального
+68 unit-тестов используют стабы и in-memory-репозиторий, поэтому быстрые и не
+зависят от окружения. aiohttp-клиент проверяется против локального
 aiohttp-сервера, API — через ASGI-transport без реального сетевого порта.
+Отдельно покрыты `/health` (200/503), границы int64 и нефинитные цены.
 Это даёт проверку контрактов и обработки ошибок без хрупких интеграционных
-зависимостей.
+зависимостей. SQL-репозиторий и celery-задача дополнительно проверяются
+e2e-запуском Docker Compose.
 
 ### 10. Что можно улучшить дальше
 
-- Интеграционные тесты репозитория на реальном PostgreSQL и CI.
+- Интеграционные тесты репозитория на реальном PostgreSQL (testcontainers) и CI.
 - Redis/RabbitMQ, отдельные deployment-ы для API/worker/beat, метрики и tracing.
-- Идемпотентность вставки (unique `(ticker, timestamp)`) и retention-политика.
-- Circuit breaker и учёт `Retry-After` для Deribit.
+- Проверка свежести последнего тика в healthcheck и retention-политика.
+- Circuit breaker, учёт `Retry-After` и single-flight защита для Deribit.
 - Ограничение доступа к API, rate limiting, кэширование `latest`.
 
 ## Публикация в GitLab
@@ -426,7 +467,9 @@ git remote add origin git@gitlab.com:<namespace>/deribit-price-service.git
 git push -u origin main
 ```
 
-Если проект создан по HTTPS, используйте HTTPS-URL вместо SSH.
+Если проект создан по HTTPS, используйте HTTPS-URL вместо SSH. В текущем
+рабочем окружении remote и GitLab-credentials отсутствуют, поэтому push не
+выполнялся автоматически.
 
 ## Лицензия
 

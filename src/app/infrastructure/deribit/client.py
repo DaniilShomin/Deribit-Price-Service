@@ -110,13 +110,13 @@ class DeribitIndexPriceClient:
 
         try:
             price = Decimal(str(raw_price))
-        except InvalidOperation as exc:
+        except (InvalidOperation, ValueError) as exc:
             raise DeribitClientError(
                 f"Deribit returned an invalid index price for {ticker.value}: {raw_price!r}"
             ) from exc
 
-        if price <= Decimal("0"):
+        if not price.is_finite() or price <= Decimal("0"):
             raise DeribitClientError(
-                f"Deribit returned a non-positive index price for {ticker.value}: {price}"
+                f"Deribit returned an invalid index price for {ticker.value}: {price}"
             )
         return price

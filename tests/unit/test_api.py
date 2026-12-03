@@ -7,8 +7,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.dependencies import get_price_repository
+from app.api.dependencies import get_price_repository, get_session
 from app.core.config import Settings
 from app.domain.entities import PriceTick
 from app.domain.tickers import Ticker
@@ -19,19 +20,32 @@ from tests.support import InMemoryPriceRepository
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
         database_url="postgresql+asyncpg://test:test@localhost:5432/test",
-        celery_data_dir=tmp_path / "celery",
         log_level="WARNING",
         environment="test",
     )
+
+
+class _SessionStub:
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error
+
+    async def execute(self, statement: object) -> None:
+        if self._error is not None:
+            raise self._error
 
 
 @asynccontextmanager
 async def _client(
     repository: InMemoryPriceRepository,
     tmp_path: Path,
+    *,
+    session: object | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
     application = create_app(_settings(tmp_path))
     application.dependency_overrides[get_price_repository] = lambda: repository
+    if session is not None:
+        # /health depends on get_session, not on the repository.
+        application.dependency_overrides[get_session] = lambda: session
     transport = httpx.ASGITransport(app=application)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
@@ -157,3 +171,80 @@ async def test_limit_is_validated(tmp_path: Path, limit: int) -> None:
         )
 
     assert response.status_code == 422
+
+
+async def test_by_date_supports_only_upper_bound(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"ticker": "btc_usd", "to": 1_500},
+        )
+
+    payload = response.json()
+    assert response.status_code == 200
+    assert [item["timestamp"] for item in payload["items"]] == [1_000]
+
+
+async def test_by_date_requires_ticker(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"from": 1_000},
+        )
+
+    assert response.status_code == 422
+
+
+async def test_by_date_rejects_timestamp_above_signed_bigint(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices/by-date",
+            params={"ticker": "btc_usd", "from": 2**63},
+        )
+
+    assert response.status_code == 422
+
+
+async def test_offset_rejects_value_above_signed_bigint(tmp_path: Path) -> None:
+    async with _client(_repository(), tmp_path) as client:
+        response = await client.get(
+            "/api/v1/prices",
+            params={"ticker": "btc_usd", "offset": 2**63},
+        )
+
+    assert response.status_code == 422
+
+
+async def test_health_returns_ok_when_database_is_available(tmp_path: Path) -> None:
+    async with _client(
+        _repository(),
+        tmp_path,
+        session=_SessionStub(),
+    ) as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+async def test_health_returns_503_when_sqlalchemy_fails(tmp_path: Path) -> None:
+    async with _client(
+        _repository(),
+        tmp_path,
+        session=_SessionStub(SQLAlchemyError("database is down")),
+    ) as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Database is unavailable"
+
+
+async def test_health_returns_503_on_socket_error(tmp_path: Path) -> None:
+    async with _client(
+        _repository(),
+        tmp_path,
+        session=_SessionStub(OSError("dns failure")),
+    ) as client:
+        response = await client.get("/health")
+
+    assert response.status_code == 503

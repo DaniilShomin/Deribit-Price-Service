@@ -8,7 +8,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-price_service}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-price_service}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -36,22 +38,19 @@ services:
       APP_DERIBIT_MAX_ATTEMPTS: ${APP_DERIBIT_MAX_ATTEMPTS:-3}
       APP_DERIBIT_RETRY_BACKOFF_SECONDS: ${APP_DERIBIT_RETRY_BACKOFF_SECONDS:-0.5}
       APP_COLLECT_INTERVAL_SECONDS: ${APP_COLLECT_INTERVAL_SECONDS:-60}
-      APP_CELERY_BROKER_URL: filesystem://
+      APP_CELERY_BROKER_URL: ${APP_CELERY_BROKER_URL:-filesystem://}
       APP_CELERY_DATA_DIR: /var/lib/celery
     ports:
       - "${APP_PORT:-8000}:8000"
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 45s
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
-        ]
+      test: ["CMD", "/app/docker/healthcheck.sh"]
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 5
-      start_period: 20s
+      start_period: 25s
     restart: unless-stopped
 
 volumes:

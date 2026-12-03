@@ -38,6 +38,9 @@ def create_celery_app(settings: Settings) -> Celery:
         accept_content=["json"],
         timezone="UTC",
         enable_utc=True,
+        task_acks_late=True,
+        worker_prefetch_multiplier=1,
+        worker_max_tasks_per_child=1000,
         beat_schedule={
             "collect-index-prices": {
                 "task": TaskName.COLLECT_INDEX_PRICES.value,

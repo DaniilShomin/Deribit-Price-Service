@@ -5,8 +5,12 @@ from typing import Literal, Self
 from pydantic import BaseModel, Field, model_validator
 
 from app.application.dto import PricePage
-from app.domain.entities import PriceTick
+from app.domain.entities import MAX_UNIX_TIMESTAMP, PriceTick
 from app.domain.tickers import Ticker
+
+# asyncpg encodes Python integers as signed 64-bit values. Reject larger input
+# at the API boundary instead of letting it become a database OverflowError.
+_MAX_SIGNED_BIGINT = MAX_UNIX_TIMESTAMP
 
 
 class PageQuery(BaseModel):
@@ -14,7 +18,12 @@ class PageQuery(BaseModel):
 
     ticker: Ticker = Field(description="Ticker symbol: btc_usd or eth_usd")
     limit: int = Field(default=100, ge=1, le=1000, description="Page size")
-    offset: int = Field(default=0, ge=0, description="Number of rows to skip")
+    offset: int = Field(
+        default=0,
+        ge=0,
+        le=_MAX_SIGNED_BIGINT,
+        description="Number of rows to skip",
+    )
 
 
 class PeriodQuery(PageQuery):
@@ -28,12 +37,14 @@ class PeriodQuery(PageQuery):
         default=None,
         alias="from",
         ge=0,
+        le=MAX_UNIX_TIMESTAMP,
         description="Inclusive lower bound, UNIX timestamp in seconds",
     )
     to_ts: int | None = Field(
         default=None,
         alias="to",
         ge=0,
+        le=MAX_UNIX_TIMESTAMP,
         description="Inclusive upper bound, UNIX timestamp in seconds",
     )
 
@@ -51,7 +62,11 @@ class PriceTickResponse(BaseModel):
 
     ticker: Ticker
     price: float = Field(gt=0, description="Index price in USD")
-    timestamp: int = Field(ge=0, description="UNIX timestamp in seconds (UTC)")
+    timestamp: int = Field(
+        ge=0,
+        le=MAX_UNIX_TIMESTAMP,
+        description="UNIX timestamp in seconds (UTC)",
+    )
 
     @classmethod
     def from_domain(cls, tick: PriceTick) -> Self:

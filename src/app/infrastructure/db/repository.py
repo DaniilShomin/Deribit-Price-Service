@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from sqlalchemy import ColumnElement, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.dto import PricePage
@@ -19,17 +20,23 @@ class SqlAlchemyPriceRepository:
         self._session = session
 
     async def add_many(self, ticks: Sequence[PriceTick]) -> None:
-        self._session.add_all(
-            [
-                PriceTickModel(
-                    ticker=tick.ticker,
-                    price=tick.price,
-                    timestamp=tick.timestamp,
-                )
-                for tick in ticks
-            ]
+        if not ticks:
+            return
+
+        values = [
+            {
+                "ticker": tick.ticker,
+                "price": tick.price,
+                "timestamp": tick.timestamp,
+            }
+            for tick in ticks
+        ]
+        statement = (
+            insert(PriceTickModel)
+            .values(values)
+            .on_conflict_do_nothing(index_elements=["ticker", "timestamp"])
         )
-        await self._session.flush()
+        await self._session.execute(statement)
 
     async def get_page(self, ticker: Ticker, *, limit: int, offset: int) -> PricePage:
         return await self._fetch_page(
