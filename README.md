@@ -31,7 +31,7 @@ PostgreSQL, SQLAlchemy 2 (async), asyncpg, Alembic, Docker Compose**.
 | Цена с фильтром по дате | `GET /api/v1/prices/by-date?ticker=btc_usd&from=...&to=...` |
 | PostgreSQL | `docker-compose.yml`, SQLAlchemy async + asyncpg, Alembic |
 | Celery | `src/app/infrastructure/celery/` |
-| Публикация | GitHub: https://github.com/DaniilShomin/Deribit-test-assignment |
+| Публикация | GitHub: https://github.com/DaniilShomin/Deribit-Price-Service |
 | README + Design decisions | этот файл |
 | Unit-тесты (опционально) | `tests/unit/` |
 | Два контейнера (опционально) | `docker-compose.yml` (`app`, `db`) |
@@ -471,9 +471,9 @@ e2e-запуском Docker Compose.
 
 Код опубликован в GitHub:
 
-- репозиторий: <https://github.com/DaniilShomin/Deribit-test-assignment>
+- репозиторий: <https://github.com/DaniilShomin/Deribit-Price-Service>
 - ветка: `main`
-- remote: `git@github.com:DaniilShomin/Deribit-test-assignment.git`
+- remote: `git@github.com:DaniilShomin/Deribit-Price-Service.git`
 
 В задании указан GitLab, но владелец проекта предоставил GitHub-remote;
 использован он. Для зеркала в GitLab достаточно добавить второй remote:
